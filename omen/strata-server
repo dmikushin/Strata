@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Launcher for the router: same contract as before (no args = run the backend, --print-cmd, --check).
+# The name must stay "strata-server": the router enables request-lifecycle tracking only for that basename.
+set -euo pipefail
+ROOT=/opt/strata-omen
+TRUNK="$ROOT/models-q4/qwen4-35b-a3b-trunk40.gguf"
+PLE="$ROOT/models-q4/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
+CMD=(/usr/bin/python3 -m serve.server --engine strata --config "$ROOT/strata.json" --host 127.0.0.1 --port 8098)
+case "${1:-}" in
+ --print-cmd) printf '%q ' "${CMD[@]}"; printf '\n'; exit ;;
+ --check)
+  [[ -x "$ROOT/engine-q4/build-q4lite/strata" && -d "$ROOT/pack" && -r "$ROOT/pack/index.txt" && -d "$ROOT/pack/tokenizer" && -d "$ROOT/mtp/rt" && -r "$TRUNK" && -r "$PLE" ]] || { printf 'strata-server: engine or prepared pack missing\n' >&2; exit 1; }
+  printf 'strata-server: ok\n  target %s\n  target %s\n  drafter %s\n' "$TRUNK" "$PLE" "$ROOT/mtp/rt"; exit ;;
+ '') ;;
+ *) printf 'strata-server: unsupported argument %s\n' "$1" >&2; exit 1 ;;
+esac
+cd "$ROOT/engine-q4/terminal"
+export LD_LIBRARY_PATH=/opt/cuda/lib64
+exec "${CMD[@]}"

@@ -1,0 +1,52 @@
+{
+ "exe": "/opt/strata-omen/engine-q4/build-q4lite/strata",
+ "cwd": "/opt/strata-omen/engine-q4/terminal",
+ "tokenizer": "/opt/strata-omen/pack/tokenizer",
+ "model_name": "strata",
+ "log": "/opt/strata-omen/logs/context/engine-q4-262144.log",
+ "env": {
+  "STRATA_ROUTE_TAIL_SKIP": "0",
+  "STRATA_PREFILL_CPU_SHARE": "0"
+ },
+ "args": [
+  "--pack",
+  "/opt/strata-omen/pack",
+  "--native",
+  "/opt/strata-omen/models-q4/qwen4-35b-a3b-trunk40.gguf",
+  "--native-dense-gguf",
+  "/opt/strata-omen/models-q4/qwen4-35b-a3b-trunk40.gguf",
+  "--ple-gguf",
+  "/opt/strata-omen/models-q4/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+  "--ple-io",
+  "ram",
+  "--expert-profile",
+  "/opt/strata-omen/data-q4/expert-profile.bin",
+  "--expert-cache",
+  "auto",
+  "--vram-reserve-mib",
+  "1024",
+  "--prefill",
+  "4096",
+  "--spec",
+  "4",
+  "--mtp",
+  "/opt/strata-omen/mtp/rt",
+  "--max-context",
+  "262144",
+  "--kv",
+  "int8",
+  "--prompt-cache",
+  "6",
+  "--conversation-cache-mib",
+  "0",
+  "--conversation-cache-slots",
+  "4"
+ ],
+ "slot_save_path": "/opt/strata-omen/sessions",
+ "disk_tier": {
+  "min_tokens": 16384,
+  "resave_growth": 16384,
+  "max_gib": 64
+ },
+ "fit_max_tokens": true
+}

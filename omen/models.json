@@ -1,0 +1,15 @@
+[
+  {
+    "names": [
+      "strata",
+      "omen/strata"
+    ],
+    "backend": "127.0.0.1:8098",
+    "launcher": "/opt/strata-omen/strata-server",
+    "family": "qwen",
+    "architecture": "qwen4-35b-a3b",
+    "param_size": "35B",
+    "quant": "UD-Q4_K_XL",
+    "context": 262144
+  }
+]

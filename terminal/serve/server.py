@@ -390,7 +390,9 @@ def popen(what: str, args: list, role: str = "engine", **kw):
 
 
 # How long close() gives the engine at each step of ending it (seconds). Module values so that a test can shorten them.
-ENGINE_QUIT_WAIT_S, ENGINE_TERM_WAIT_S, ENGINE_KILL_WAIT_S = 20, 5, 20
+ENGINE_QUIT_WAIT_S, ENGINE_TERM_WAIT_S, ENGINE_KILL_WAIT_S = 5, 5, 5
+# The model router's 30 s parent deadline must not orphan the engine: 5 s for each step (fork disk-tier
+# ffacc2dc, "Shutdown: give QUIT, terminate and kill 5 s each instead of 20 s").
 
 
 def end_leftover_engines(exe: str) -> None:
@@ -2910,6 +2912,8 @@ class StrataEngine:
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
         the HTTP layer turns it into an SSE comment, which keeps clients' watchdogs calm and notices a client that
         has gone.  A consumer that stops early (or `cancel`) makes the engine STOP, so it does not run to max_new."""
+        if cancel.is_set():
+            return  # Last boundary before any native command, including batch admission.
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
         bias_api.validate_request(sampling or {}, self, None)
@@ -2920,6 +2924,10 @@ class StrataEngine:
         self.progress, self.progress_ms, self.reused = None, 0, 0
         self.prefill_tok_s_mean = None
         self.stat = {}                   # Ling-3.2-Air: this request's STAT line (before its DONE)
+        # The conversation this process will hold after the request, for the disk tier (serve/disk_tier.py): the
+        # prompt now, each generated token as it comes.  Bound to the process, so a restarted engine holds nothing.
+        # An image request's identity is not its ids alone: it is recorded as unknown.
+        self.live = None if embeddings else {"proc": self.proc, "prompt_len": len(ids), "ids": list(ids)}
         lines_q, stop_line = self.lines, "STOP\n"
         proc0 = self.proc                # the engine this request runs on (#5573: its STOP goes to it, never to a successor)
         # logprobs: the engine writes "LP <logprob> [id:logprob ...]" right after each "T <id>" (the same
@@ -2936,6 +2944,10 @@ class StrataEngine:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
             head = "GEN 0 prefill=1"
         line = f"{head} {','.join(str(int(t)) for t in ids)}\n"   # (a bad id stays the request's own ValueError)
+        if hasattr(cancel, "strata_lifecycle"):
+            registry, key = cancel.strata_lifecycle
+            registry.bind(key, self.proc)
+            cancel.strata_native_done = False
         try:
             self.proc.stdin.write(line)
             self.proc.stdin.flush()
@@ -2944,6 +2956,8 @@ class StrataEngine:
                 raise EngineClosing("this instance is draining; retry against the next instance") from None
             raise self._engine_died(proc0) from None
         done = False
+        if hasattr(cancel, "strata_lifecycle"):
+            cancel.strata_native_done = False
         # #481: how long the engine may stay silent from here.  Until the first line: the request's first prompt
         # chunk at the slowest prompt reading on top of silence_s; a PP line resets it to its own chunk's time.
         silence = float(self.silence_s or 0)
@@ -3006,6 +3020,8 @@ class StrataEngine:
                         if isinstance(carry, str) and carry.startswith("LP "):
                             self.lp_lines.append((t, carry))
                             carry = NO_LINE
+                    if self.live is not None:
+                        self.live["ids"].append(t)
                     yield t
                 elif line.startswith("PP "):
                     f = line.split()
@@ -3030,12 +3046,15 @@ class StrataEngine:
                 elif line.startswith("DONE"):
                     self._parse_done(line)
                     done = True
+                    if hasattr(cancel, "strata_lifecycle"):
+                        cancel.strata_native_done = True
                     if self.last.get("finish") == "nonfinite":   # #879
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
                     self._raise_if_closed_under(self.last.get("finish"), cancel)
                     return
                 elif line.startswith("ERR"):
                     done = True
+                    self.live = None                      # a refused request: what the engine holds is not known
                     self._raise_if_fatal_gpu(line)
                     self._swallow_trailing_done(lines_q)  # an engine that ended the request on ERR may still print its DONE
                     raise ValueError(line[4:].strip())
@@ -3075,6 +3094,8 @@ class StrataEngine:
                         self.stat = ling32_kind.parse_stat(line)
                     if line.startswith("DONE"):
                         self._parse_done(line)
+                        if hasattr(cancel, "strata_lifecycle"):
+                            cancel.strata_native_done = True
                         break
                     if not self.can_stop:
                         heard = time.monotonic()
@@ -3177,6 +3198,8 @@ class StrataEngine:
         that never ends is still ended."""
         if action not in ("save", "restore") or any(c in path for c in "\r\n\0"):
             raise ValueError("invalid session command")
+        if action == "restore":
+            self.live = None                                # replaced by the file; the disk tier sets what it holds
         try:
             self.proc.stdin.write(f"{'SAVE' if action == 'save' else 'RESTORE'} {path}\n")
             self.proc.stdin.flush()
@@ -6395,7 +6418,7 @@ class Service:
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
             declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
         """The request's events (see _run); with "prevent_sleep" in the config, the PC stays awake while it runs or waits."""
-        ka = self.keep_awake
+        ka = getattr(self, "keep_awake", None)
         if ka is not None:
             ka.acquire()
         gate = self.key_limits
@@ -6409,7 +6432,8 @@ class Service:
                 gate.acquire(getattr(cancel, "_strata_key", None), cancel=cancel,
                              deadline=None if self.queue_timeout_s is None else time.monotonic() + self.queue_timeout_s)
                 counted = True
-            yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred)
+            yield from self._lifecycle_run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only,
+                                          deferred)
         finally:
             if counted:
                 gate.release(getattr(cancel, "_strata_key", None))
@@ -6433,6 +6457,29 @@ class Service:
             if lp != 1:
                 raise ValueError(
                     f"loop_passes: engine was started without --loop-adapter (only 1 is valid, got {lp})")
+
+    def _lifecycle_run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
+                       declared_only=False, deferred=False):
+        owner = getattr(cancel, "strata_lifecycle", None)
+        if owner is None:
+            yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred)
+            return
+        registry, key = owner
+        if getattr(self.engine, "batch", 0):
+            # Batch needs its own BDONE evidence; never infer it from consumer close.
+            cancel.strata_native_done = False
+            if getattr(self.engine, "proc", None) is not None:
+                registry.bind(key, self.engine.proc)
+        registry.engine_enter(key)
+        try:
+            yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred)
+        finally:
+            if getattr(cancel, "strata_native_done", True):
+                # Native DONE proves quiescence even if decoding then raises
+                # EngineNonFinite; generation outcome is not process liveness.
+                registry.engine_exit(key)
+            else:
+                registry.update(key, "termination_unconfirmed")
 
     def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
              declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
@@ -6643,6 +6690,17 @@ class Service:
                         self.ensure_loaded()
                     elif not (self.loaded() and not self._vision_down()):
                         with self._inference_fifo(deadline, cancel):
+                            self.ensure_loaded()
+                    # The disk tier (serve/disk_tier.py): save the conversation this request leaves, restore the one it
+                    # resumes.  Single-request mode only - it needs the FIFO, which parallel requests do not hold.
+                    if not par and emb is None and getattr(self, "disk_tier", None) is not None:
+                        with self.status_lock:
+                            st.update(busy=True, phase="switching conversations (disk tier)")
+                        try:
+                            self.disk_tier.before(self.engine, ids)
+                        except EngineDied as e:             # the file exchange ended the engine: start it again
+                            print(f"[strata] disk tier: {e}; restarting the engine, this request reads its prompt",
+                                  flush=True)
                             self.ensure_loaded()
                     with self.status_lock:
                         if par:
@@ -7621,11 +7679,92 @@ def body_limit() -> int:
     return mib << 20 if mib > 0 else CHUNKED_BODY_MAX
 
 
+class RequestLifecycle:
+    """Bounded request facts; an evicted ID is unknown, never implicitly done."""
+
+    def __init__(self, active_limit=1024, terminal_limit=4096):
+        self.lock = threading.Lock()
+        self.epoch = uuid.uuid4().hex
+        self.records = {}
+        self.terminal = collections.deque()
+        self.active_limit = active_limit
+        self.terminal_limit = terminal_limit
+
+    def _terminal(self, key):
+        self.records[key] = {"state": "done", "running": 0, "handler_done": True}
+        self.terminal.append(key)
+        while len(self.terminal) > self.terminal_limit:
+            self.records.pop(self.terminal.popleft(), None)
+
+    def _reconcile(self):
+        for key, record in tuple(self.records.items()):
+            if self.records.get(key) is not record:
+                continue
+            proc = record.get("proc")
+            if record["handler_done"] and record["running"] and proc is not None and proc.poll() is not None:
+                self._terminal(key)
+
+    def begin(self, key):
+        with self.lock:
+            self._reconcile()
+            if not re.fullmatch(r"[0-9a-f]{32}", key) or key in self.records:
+                raise ValueError("Strata lifecycle rejected an invalid or duplicate request ID")
+            if len(self.records) - len(self.terminal) >= self.active_limit:
+                # Reject before any generation; never discard live native evidence.
+                raise ValueError("Strata lifecycle concurrent request limit reached")
+            self.records[key] = {"state": "accepted", "running": 0, "handler_done": False}
+
+    def update(self, key, state):
+        with self.lock:
+            if key in self.records and self.records[key]["state"] != "done":
+                self.records[key]["state"] = state
+
+    def bind(self, key, proc):
+        with self.lock:
+            if key in self.records:
+                self.records[key]["proc"] = proc
+
+    def engine_enter(self, key):
+        with self.lock:
+            self.records[key]["running"] += 1
+            self.records[key]["state"] = "running"
+
+    def engine_exit(self, key):
+        with self.lock:
+            record = self.records.get(key)
+            if record is None:
+                return
+            record["running"] -= 1
+            if record["handler_done"] and not record["running"]:
+                self._terminal(key)
+
+    def finish(self, key):
+        with self.lock:
+            record = self.records.get(key)
+            if record is not None:
+                record["handler_done"] = True
+                if not record["running"] and record["state"] != "done":
+                    self._terminal(key)
+            self._reconcile()
+
+    def status(self, key):
+        with self.lock:
+            self._reconcile()
+            record = self.records.get(key)
+            return None if record is None else {"id": key, "epoch": self.epoch,
+                "state": record["state"], "terminal": record["state"] == "done"}
+
+
 def make_handler(svc: Service):
+    lifecycle = RequestLifecycle()
+    active_handlers = set()
     class Handler(BaseHTTPRequestHandler):
         timeout = PEER_STALL_S
         protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
 
+        lifecycle_id = None
+        lifecycle_chunks = None
+        lifecycle_cancel = None
         record = None                                       # #332: this request's monitor record, if kept
         watch_done = None                                   # #430 #431: stops this request's disconnect watcher
         cancel_event = None                                 # active generation owned by this handler
@@ -7636,9 +7775,17 @@ def make_handler(svc: Service):
             pass
 
         def handle_one_request(self):
-            self.answer_started = False
-            super().handle_one_request()
-            self._drain_body()
+            # Count before reading headers: an accepted, unparsed POST can still GEN.
+            # HTTP/1.0 closes after one request, so no idle keepalive is counted.
+            with lifecycle.lock:
+                active_handlers.add(self)
+            try:
+                self.answer_started = False
+                super().handle_one_request()
+                self._drain_body()
+            finally:
+                with lifecycle.lock:
+                    active_handlers.discard(self)
 
         def send_response(self, code, message=None):
             self.answer_started = True                 # a malformed-request answer can only replace one not yet begun
@@ -7792,7 +7939,14 @@ def make_handler(svc: Service):
             # before the close reaches it, and that request fails with "response ended prematurely" without the
             # server ever reading it (a .NET agent app, 2026-10-03: 25 of ~1000 requests, 1-24 ms after the previous answer).
             self.send_header("Connection", "close")
+            if self.lifecycle_id is not None:
+                self.send_header("X-Strata-Request-ID", self.lifecycle_id)
+                self.send_header("X-Strata-Lifecycle-Epoch", lifecycle.epoch)
             super().end_headers()
+
+        def _internal_lifecycle(self):
+            return (self.client_address[0] in ("127.0.0.1", "::1") and
+                    not self.headers.get("Origin") and self._authorized())
 
         def _watch_client(self, cancel: threading.Event) -> None:
             """#430 #431: cancel the request as soon as its client hangs up.  A non-streamed request writes nothing
@@ -7800,6 +7954,9 @@ def make_handler(svc: Service):
             usually still succeeds), so a dropped request kept the engine busy until its answer or the whole prompt
             was done.  Every 0.5 s: the socket readable with nothing to read (EOF) means the client closed it.  A
             request is HTTP/1.0 and fully read here, so no later bytes are expected - data is not a hang-up."""
+            if self.lifecycle_id is not None:
+                self.lifecycle_cancel = cancel
+                cancel.strata_lifecycle = (lifecycle, self.lifecycle_id)
             done = self.watch_done = threading.Event()
             self.cancel_event = cancel
             # #5004 (the config's "api_keys"): carry the key this request arrived on to Service.run(), where the
@@ -7918,6 +8075,30 @@ def make_handler(svc: Service):
 
         def do_GET(self):
             path = self.path.split("?")[0].rstrip("/")
+            if path == "/internal/request-lifecycle":
+                if not self._internal_lifecycle():
+                    if not self.answer_started:
+                        self._json(403, {"error": {"message": "Strata lifecycle requires a local non-browser client"}})
+                    return
+                key = parse_qs(urlsplit(self.path).query).get("id", [""])[0]
+                if not key:
+                    with svc.status_lock:
+                        quiet = not svc.status.get("busy") and not svc.status.get("queued")
+                    with lifecycle.lock:
+                        lifecycle._reconcile()
+                        handlers = (bool(active_handlers - {self}) or
+                                    any(not r["handler_done"] or r["running"] for r in lifecycle.records.values()))
+                    # Native process death is reconciled above; live unknown work
+                    # keeps busy/queued or its handler, not a fabricated DONE.
+                    with getattr(self.server, "accepted_lock", contextlib.nullcontext()):
+                        accepted = getattr(self.server, "accepted_requests", set()) - {self.connection}
+                    self._json(200, {"protocol": "strata-lifecycle-v1", "epoch": lifecycle.epoch,
+                                     "quiescent": quiet and not handlers and not accepted})
+                    return
+                record = lifecycle.status(key)
+                self._json(200 if record is not None else 404,
+                           record or {"error": {"message": "Strata lifecycle ticket not issued"}})
+                return
             if path.startswith("/v1/") and self._foreign_page(body=False):
                 return
             if path.startswith("/tool-media/"):
@@ -8461,6 +8642,14 @@ def make_handler(svc: Service):
                                        if path == "/v1/responses" else {"error": model_err})
                             return
                 if path in ("/completion", "/v1/chat/completions", "/v1/messages", "/v1/responses"):
+                    if path != "/completion":              # the three chat paths, as the custom patch had it
+                        key = self.headers.get("X-Strata-Request-ID")
+                        if key is not None:
+                            if not self._internal_lifecycle():
+                                self._json(403, {"error": {"message": "Strata lifecycle requires a local non-browser client"}})
+                                return
+                            lifecycle.begin(key)
+                            self.lifecycle_id = key
                     self.record = svc.begin_request(path, req)
                 if path == "/v1/responses":
                     self._responses(req)
@@ -8543,6 +8732,14 @@ def make_handler(svc: Service):
                 self._json(500, responses_error_body(message, "server_error") if path == "/v1/responses"
                            else {"error": {"type": "server_error", "message": message}})
             finally:
+                # Close the outer consumer before acknowledging termination: its nested
+                # generators STOP and drain this request's engine DONE under the FIFO.
+                if self.lifecycle_id is not None:
+                    lifecycle.update(self.lifecycle_id, "cancelling" if self.lifecycle_cancel is not None and
+                                     self.lifecycle_cancel.is_set() else "finishing")
+                    if self.lifecycle_chunks is not None:
+                        self.lifecycle_chunks.close()
+                    lifecycle.finish(self.lifecycle_id)
                 if reserved:
                     svc.release_inference()
                 svc.drop_embeddings()                        # the images' file of a request that never got to run()
@@ -8759,11 +8956,12 @@ def make_handler(svc: Service):
                     pass
 
         def _capture(self, items, api):
-            """Retain bounded input/output for the monitor without changing the API response (the items as they
-            are when the monitor is off)."""
-            if self.record is None:
-                return items
-            return self._captured(items, api)
+            """Retain bounded monitor output and own the request consumer until cleanup."""
+            captured = items if self.record is None else self._captured(items, api)
+            if self.lifecycle_id is not None:
+                self.lifecycle_chunks = captured
+                lifecycle.update(self.lifecycle_id, "running")
+            return captured
 
         def _captured(self, items, api):
             try:
@@ -9455,10 +9653,33 @@ def api_key_limits_of(value, slots: int):
     return out
 
 
+class LifecycleServer(Server):
+    """The imported Server plus the accepted-socket set GET /internal/request-lifecycle reads: a connection the
+    server accepted but no handler has parsed yet can still carry a POST that reaches the engine."""
+
+    def __init__(self, *args, **kwargs):
+        self.accepted_lock = threading.Lock()
+        self.accepted_requests = set()
+        super().__init__(*args, **kwargs)
+
+    def get_request(self):
+        request, address = super().get_request()
+        with self.accepted_lock:
+            self.accepted_requests.add(request)
+        return request, address
+
+    def shutdown_request(self, request):
+        try:
+            super().shutdown_request(request)
+        finally:
+            with self.accepted_lock:
+                self.accepted_requests.discard(request)
+
+
 def serve(svc: Service, host="127.0.0.1", port=8095) -> ThreadingHTTPServer:
     svc.host_names = host_names_for(host, svc.allowed_hosts, svc.trusted_origins)
     svc.start_telemetry()
-    httpd = Server((host, port), make_handler(svc))
+    httpd = LifecycleServer((host, port), make_handler(svc))
     httpd.svc = svc
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     return httpd
@@ -10392,6 +10613,18 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             raise SystemExit(f"[strata] {e}")
         print(f"[strata] slot save/restore on: {svc.slot_save_path} (session files are kept until deleted: "
               "about 1.2 GB per 63K-token conversation; restore only files this server wrote)", flush=True)
+    # The disk tier saves and restores conversations by itself, in slot_save_path (serve/disk_tier.py).
+    tier_cfg = cfg.get("disk_tier")
+    if tier_cfg:
+        if not svc.slot_save_path:
+            raise SystemExit("[strata] \"disk_tier\" needs \"slot_save_path\": the directory its files go to")
+        if getattr(svc.engine, "batch", 0):
+            raise SystemExit("[strata] \"disk_tier\" works with one request at a time, not with \"parallel\"")
+        from serve.disk_tier import DiskTier
+        svc.disk_tier = DiskTier(svc.slot_save_path, SessionRefused, **(tier_cfg if isinstance(tier_cfg, dict) else {}))
+        t = svc.disk_tier
+        print(f"[strata] disk tier on: conversations of {t.min_tokens}+ tokens saved when left after growing "
+              f"{t.resave_growth}, at most {t.max_bytes / (1 << 30):.0f} GiB of files", flush=True)
     mode = str(cfg.get("anthropic_thinking") or "model")   # #278: "on_request" = only when the request asks
     if mode not in ("model", "on_request"):
         raise SystemExit(f"[strata] config anthropic_thinking must be \"model\" or \"on_request\", not {mode!r}")
