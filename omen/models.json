@@ -10,6 +10,6 @@
     "architecture": "qwen4-35b-a3b",
     "param_size": "35B",
     "quant": "UD-Q4_K_XL",
-    "context": 262144
+    "context": 1048576
   }
 ]
