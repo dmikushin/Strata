@@ -1,0 +1,19 @@
+[Unit]
+Description=Omen Strata model router
+After=network-online.target
+
+[Service]
+Type=simple
+User=marcusmae
+Group=marcusmae
+Environment=HOME=/home/marcusmae
+WorkingDirectory=/opt/strata-omen
+ExecStart=/usr/bin/python3 /opt/strata-omen/ollama-dflash-router --listen 127.0.0.1:11434 --models /opt/strata-omen/models.json --idle-timeout 600 --busy-wait 120 --concurrency 8
+LimitMEMLOCK=infinity
+MemorySwapMax=0
+Restart=always
+RestartSec=3
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target

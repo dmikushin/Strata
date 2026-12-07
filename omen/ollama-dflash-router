@@ -1,0 +1,3402 @@
+#!/usr/bin/env python3
+"""Ollama-API front end that adds llama-server models to an existing ollama.
+
+Ollama cannot express these models. Its Modelfile parser rejects speculative
+decoding outright ("unknown parameter 'spec_type'"), and it only knows the
+architectures its own build knows -- Qwen3.8-Flash-Next declares
+`general.architecture = qwen4exp`, which needs a llama.cpp newer than the one
+ollama ships. So they are run by llama-server, and this process puts an
+ollama-shaped API in front of them.
+
+It speaks the ollama REST API and routes by model name:
+
+    a name in --models  ->  that model's llama-server, started on demand
+    everything else     ->  the real ollama, untouched
+
+It binds 127.0.0.1:11434, which is free on this host because ollama itself
+listens on the docker0 address 172.17.0.1:11434. Nothing about the ollama
+service needs to change, and existing clients keep talking to it directly.
+--listen is repeatable, so the same router can also answer on an address a
+container can reach (the docker0 gateway) without disturbing that arrangement.
+
+The models it serves are declared in a JSON file (--models), a list of:
+
+    { "names":    ["deepseek-v4-dflash", "gambetta/deepseek-v4-flash"],
+      "backend":  "127.0.0.1:8090",
+      "launcher": "~/bin/dflash-server" }
+
+The first name is canonical -- it is what /api/tags and /v1/models advertise,
+and what llama-server is told -- and the rest are accepted aliases that never
+leak back out. That is how one loaded model can be `deepseek-v4-dflash` to a
+local `ollama run` and `gambetta/deepseek-v4-flash` to a remote gateway that
+namespaces models by the machine serving them.
+
+Both the native ollama endpoints (/api/chat, /api/generate, /api/tags,
+/api/show, /api/ps) and the OpenAI-compatible ones (/v1/models,
+/v1/chat/completions, /v1/completions) are served, because `ollama run` uses the
+former and Unsloth Studio uses the latter.
+
+Each model's llama-server is started on the first request for it and stopped
+again after --idle-timeout seconds without one.
+
+At most ONE model is loaded at any time. Starting a model stops whichever other
+model is loaded, and that is a memory limit rather than a design preference:
+measured whole-process residency is 184.2 GiB for Qwen3.8-Flash-Next (Q8_0,
+ctx 262144) and 182.8 GiB for DeepSeek-V4-Flash (Q4, ctx 1048576), against a
+dflash.slice cap of 280 GiB. Two of them do not fit, and the arithmetic that
+said they did was wrong in a way worth recording: this host permanently holds
+about 108 GiB of tmpfs in /dev/shm, which is never reclaimed, so the usable
+figure was ~395 GiB rather than the 460 GiB user.slice cap. Loading both
+reached 363.6 GiB, drove /user.slice pressure to 88.9%, and systemd-oomd
+killed 85 unrelated processes across four tmux sessions -- and this router.
+
+A model that is in use is never evicted: the request that would have displaced
+it is answered with a line saying which model is loaded and busy. A model that
+is merely LOADING with nothing waiting on it IS evicted, and the log says so --
+otherwise a load nobody is waiting for would block the model somebody is.
+
+Separately, only ONE request is served at a time. That is a different rule with
+a different reason: generation here is bound by memory bandwidth, not by cores,
+so two requests do not overlap -- they halve each other. It applies to two
+requests for the same model just as much as for different ones. A request that
+arrives while another is being served waits up to --busy-wait for its turn and
+is then told which model is busy, rather than hanging for the minutes a
+generation takes.
+
+Usage:
+    ollama-dflash-router                 run in the foreground
+    ollama-dflash-router --check         probe upstreams and exit
+    ollama-dflash-router --no-autostart  never spawn llama-server itself
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import glob
+import hashlib
+import http.client
+import collections
+import json
+import math
+import os
+import re
+import signal
+import shlex
+import socket
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HOP_BY_HOP = {
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailers", "transfer-encoding", "upgrade",
+}
+
+
+class ConfigError(Exception):
+    """A models file that cannot be used, reported without a traceback."""
+
+
+def rfc3339now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+class Upstream:
+    """A plain host:port HTTP upstream."""
+
+    def __init__(self, addr: str):
+        host, _, port = addr.rpartition(":")
+        self.host = host or "127.0.0.1"
+        self.port = int(port)
+
+    @property
+    def addr(self) -> str:
+        return f"{self.host}:{self.port}"
+
+    def connect(self, timeout: float | None = None) -> http.client.HTTPConnection:
+        return http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+
+    def request(self, method: str, path: str, body=None, headers=None,
+                timeout: float | None = None):
+        conn = self.connect(timeout)
+        try:
+            conn.request(method, path, body=body, headers=headers or {})
+            return conn, conn.getresponse()
+        except BaseException:
+            conn.close()
+            raise
+
+    def json(self, method: str, path: str, payload=None, timeout: float = 10.0):
+        body = None
+        headers = {}
+        if payload is not None:
+            body = json.dumps(payload).encode()
+            headers["Content-Type"] = "application/json"
+        conn, resp = self.request(method, path, body, headers, timeout)
+        try:
+            raw = resp.read()
+            if resp.status >= 400:
+                raise RuntimeError(f"{method} {path} -> {resp.status}: {raw[:200]!r}")
+            return json.loads(raw) if raw else None
+        finally:
+            conn.close()
+
+    def alive(self, path: str = "/", timeout: float = 2.0) -> bool:
+        try:
+            conn, resp = self.request("GET", path, timeout=timeout)
+            try:
+                resp.read()
+                return resp.status < 500
+            finally:
+                conn.close()
+        except OSError:
+            return False
+
+
+class BackendFailed(RuntimeError):
+    """A failed backend that will not be restarted again: refuse rather than load.
+
+    Raised instead of a restart when the restart limit says another ~90 s load would only repeat the
+    failure. The request path reports it as `backend_failed` with HTTP 503, an existing code the
+    gateway already treats as non-transient (it does not wait on it).
+    """
+
+
+# How many automatic restarts of a FAILED backend are allowed, and over what window.
+#
+# One per request: a request that restarted the engine and then finds it failed again has watched it
+# fail twice; a third load would cost it another ~90 s for a result it has no reason to expect.
+#
+# Three per model in fifteen minutes, across requests. A load is ~90 s on vinet, so three restarts are
+# ~4.5 min of the card loading in a 15-min window — about 30 %, the most a genuinely broken engine
+# should cost the card and the client's time. One is too few: the failure that prompted this (the
+# capture race, ninfer "capture transaction is not reservable") occurred once in ~5 h of compaction
+# traffic, and two independent occurrences close together must not condemn a sound engine. The window
+# forgets: restarts older than 15 min drop out, so a healthy stretch re-allows a restart.
+RESTART_PER_REQUEST = 1
+RESTART_LIMIT = 3
+RESTART_WINDOW = 15 * 60
+
+
+class BackendSupervisor:
+    """Owns the llama-server process for one model."""
+
+    def __init__(self, name: str, upstream: Upstream, launcher: str,
+                 autostart: bool, load_budget: float,
+                 idle_timeout: float = 0.0,
+                 backend_log: str = "/var/log/dflash/backend.log"):
+        self.name = name
+        self.upstream = upstream
+        self.launcher = launcher
+        self.autostart = autostart
+        self.load_budget = load_budget
+        self.idle_timeout = idle_timeout
+        self.backend_log = backend_log
+        self.proc: subprocess.Popen | None = None
+        self.lifecycle_epoch = 0
+        self.lock = threading.Lock()
+        self.started_at: float | None = None
+        # First moment probe() saw this backend answering. Cleared only when
+        # the process actually goes away -- a failed probe is not that, and
+        # treating it as such let one timeout reset an hours-old model. So a
+        # stale value can outlive a process; it is always OLDER than the
+        # current tenancy, which makes the floor under-protect rather than
+        # over-protect, and that is the safe way round.
+        self.healthy_since: float | None = None
+        self.failure_note = ""
+        # The pid that was healthy when healthy_since was set. A refusal counts as a FAILURE only
+        # from that same process: healthy_since can outlive its process (see above), and a
+        # different process answering 503 is loading, not failed.
+        self.healthy_pid: int | None = None
+        # Monotonic times of automatic restarts after a FAILED backend, oldest first. Only the last
+        # RESTART_WINDOW seconds count, so a healthy stretch clears it.
+        self.restart_times: collections.deque[float] = collections.deque()
+        self._weights: int | None = None
+        # Basename of the launcher's executable, learned once on demand.
+        self._program: str | None = None
+        # Set by ModelSet once every supervisor exists. Consulted before a
+        # start, so that starting this model evicts whichever other one is
+        # loaded -- there is only room for one.
+        self.residency: Residency | None = None
+        # Idle accounting. The count and the timestamp are both needed: a
+        # streaming response runs for minutes after its request began, so a
+        # timestamp alone would let the watchdog kill a live generation.
+        self.use_lock = threading.RLock()
+        self.use_changed = threading.Condition(self.use_lock)
+        self.draining = False
+        self.restart_operation = None
+        self.restart_waiters = 0
+        self.restart_queue_limit = 64
+        self.inflight = 0
+        # A closed HTTP socket is not an engine DONE acknowledgement.
+        self.cancel_pending = set()
+        self.recovering = False
+        self.last_used = time.monotonic()
+        # Whether this tenancy has been taken up to speed. Reset wherever
+        # healthy_since is, because both describe one process's lifetime.
+        self.warmed = False
+
+    @property
+    def busy(self) -> int:
+        with self.use_lock:
+            return self.inflight + len(self.cancel_pending) + int(self.draining or self.recovering)
+
+    def probe(self) -> str:
+        """Return 'healthy', 'loading', 'failed' or 'down'.
+
+        The distinction matters: while llama-server maps a 150 GiB target it
+        already listens and answers /health with 503 "Loading model". Treating
+        that as 'down' would spawn a second server that then dies on a bound
+        port, and the real one's progress would be invisible.
+        """
+        try:
+            conn, resp = self.upstream.request("GET", "/health", timeout=2.0)
+            try:
+                body = resp.read()
+                state = "healthy" if resp.status == 200 else "loading"
+            finally:
+                conn.close()
+        except OSError:
+            state = "down"
+        # A DEFINITE refusal from a backend that has already served in this tenancy is a
+        # failure, not a load. MEASURED on vinet 2026-10-07: ninfer hit an internal error at
+        # 01:32 and went fail-stop for good -- fail_all_locked sets failed_
+        # (ninfer-3090/src/runtime/engine/engine_core.h:2196), /health answers 503
+        # {"status":"unavailable"} for the rest of the process's life, /slots still answers.
+        # Read as "loading", it was never reaped by the watchdog (which spares a load in
+        # flight), every request would have waited out its load budget, and nothing was logged
+        # -- 70 minutes until it was noticed by hand.
+        #
+        # One probe is enough, because neither engine says this transiently. llama.cpp answers
+        # non-200 on /health only while `is_ready` is false (tools/server/server-http.cpp:
+        # 253-270), and is_ready is stored true once at startup and never cleared
+        # (tools/server/server.cpp:428, 487); its health handler answers ok even while sleeping
+        # (server-context.cpp:4654-4664). ninfer's 503 after attach() means failed_ or stopping_.
+        #
+        # Only an HTTP response counts. A timeout or a refused connection stays "down", as before:
+        # under load a 2 s probe can miss, and treating that as a failure is exactly the class of
+        # bug recorded below for healthy_since.
+        if (state == "loading" and self.healthy_since is not None
+                and self.healthy_pid is not None and self.backend_pid() == self.healthy_pid):
+            state = "failed"
+            self.failure_note = (f"/health answered {resp.status}: "
+                                 f"{body[:120].decode('utf-8', 'replace').strip()}")
+        # When it BECAME servable, which is not when it was spawned: a cold
+        # map can take longer than the residency floor, and anchoring on spawn
+        # would hand a model zero protection on exactly the hosts where a
+        # reload costs most. Set here because probe() is the only place the
+        # transition is observed, including for a backend this router adopted
+        # rather than started.
+        #
+        # NOT cleared here. A failed probe means the probe failed -- a 2 s
+        # timeout under load reads the same as a dead process -- and clearing
+        # on that let one blip reset an hours-old model to age zero, re-arming
+        # the floor over and over. Worse, a clear racing with admitting's read
+        # made `age` None and skipped the floor entirely, turning protection
+        # into a bypass. Only an actual stop clears it, in stop() and _spawn(),
+        # where the process really did go away. A stale anchor that outlives a
+        # process errs toward evictable, which is the safe direction.
+        if state == "healthy" and self.healthy_since is None:
+            self.healthy_since = time.monotonic()
+            self.healthy_pid = self.backend_pid()
+            # Both clocks start at the same event. The idle clock was stamped
+            # when a handler gave up waiting and returned a progress line, so
+            # a load whose waiter left early was already part-way through its
+            # idle window by the time it could serve anything. The watchdog
+            # would not have killed it mid-load -- stop_if_idle refuses
+            # anything not healthy -- but it did shorten the window a model
+            # got once it was usable. The cost is the other side: a load
+            # nobody comes back for now holds memory for a full timeout.
+            with self.use_lock:
+                self.last_used = time.monotonic()
+        return state
+
+    def healthy(self) -> bool:
+        return self.probe() == "healthy"
+
+    def weights_bytes(self) -> int:
+        """Total size of the model files, for a progress estimate."""
+        if self._weights is None:
+            total = 0
+            try:
+                out = subprocess.run([self.launcher, "--check"], capture_output=True,
+                                     text=True, timeout=30).stdout
+                for line in out.splitlines():
+                    parts = line.split(None, 1)
+                    if len(parts) == 2 and parts[0] in ("target", "drafter"):
+                        path = parts[1].strip()
+                        if not os.path.isfile(path):
+                            continue
+                        # a split GGUF: sum every shard
+                        m = re.match(r"(.*)-(\d{5})-of-(\d{5})\.gguf$", path)
+                        if m:
+                            stem, _, n = m.groups()
+                            for i in range(1, int(n) + 1):
+                                shard = f"{stem}-{i:05d}-of-{n}.gguf"
+                                if os.path.isfile(shard):
+                                    total += os.path.getsize(os.path.realpath(shard))
+                        else:
+                            total += os.path.getsize(os.path.realpath(path))
+            except Exception:
+                pass
+            if not total:
+                # Silence here is how a broken denominator survives. The ninfer launcher
+                # printed `artefact` where this looks for `target`, so the total came out
+                # zero, the loading bar lost its denominator and simply never appeared --
+                # for a week, because nothing said anything. Name the launcher: the next
+                # mismatch should be visible the first time it happens, rather than after
+                # someone notices a missing bar and goes looking for why.
+                log(f"{self.name}: {self.launcher} --check named no readable "
+                    f"target/drafter file, so the loading bar has no total")
+            self._weights = total
+        return self._weights
+
+    def backend_program(self) -> str:
+        """Basename of the executable this model's launcher runs.
+
+        Asked of `launcher --print-cmd`, which every launcher here supports and
+        which the startup check already uses. Cached: the answer cannot change
+        while the router runs, and looking up a pid must not fork.
+
+        An empty answer means "match on the port alone", which is less specific
+        but still correct; a WRONG program name silently disables eviction, so
+        the failure is logged rather than assumed away.
+        """
+        if self._program is None:
+            self._program = ""
+            try:
+                out = subprocess.run([self.launcher, "--print-cmd"],
+                                     capture_output=True, text=True, timeout=20)
+                argv = shlex.split(out.stdout.strip())
+                if argv:
+                    self._program = os.path.basename(argv[0])
+                else:
+                    log(f"{self.name}: launcher --print-cmd said nothing; "
+                        f"matching the backend on --port alone")
+            except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                log(f"{self.name}: cannot ask the launcher for its program "
+                    f"({type(exc).__name__}); matching on --port alone")
+        return self._program
+
+    def backend_pid(self) -> int | None:
+        """PID of the backend serving our port, or None.
+
+        Found by argv rather than by a remembered handle, because this router
+        may not be the one that spawned it: `start_new_session=True` detaches
+        the backend from our process group, so a foreground router that is
+        restarted, or a `dflash-server` started by hand, leaves 160 GiB
+        resident with `self.proc` set to None. (Under the systemd unit this
+        does not arise -- KillMode=control-group takes the backend down with
+        the router, measured.) Matching on `--port` as well as on the program
+        name is what keeps this from ever naming a backend that belongs to
+        somebody else.
+
+        The program name comes from the launcher. It was the literal
+        "llama-server" until a model ran a different engine, and then the
+        omission was silent and expensive: ninfer-serve matched nothing, so its
+        pid was never found, residency could not evict it, and the next model's
+        llama-server started onto a card that was already full and died with
+        "failed to load model". Nothing in the router explained why.
+        """
+        want = str(self.upstream.port)
+        program = self.backend_program()
+        for d in glob.glob("/proc/[0-9]*"):
+            try:
+                argv = open(d + "/cmdline", "rb").read().decode(
+                    errors="replace").split("\0")
+            except OSError:
+                continue
+            if not argv or (program and not argv[0].endswith(program)):
+                continue
+            try:
+                if argv[argv.index("--port") + 1] != want:
+                    continue
+                return int(os.path.basename(d))
+            except (ValueError, IndexError):
+                continue
+        return None
+
+    @contextlib.contextmanager
+    def use(self, on_wait=None, connected=None, tick=5.0):
+        """Atomically admit or wait for restart; never replay an admitted request."""
+        with self.use_changed:
+            while self.recovering:
+                if connected is not None and not connected():
+                    raise ClientDisconnected()
+                self.use_changed.wait(0.1)
+            operation = self.restart_operation if self.draining else None
+            while self.draining:
+                operation = self.restart_operation
+                if self.restart_waiters >= self.restart_queue_limit:
+                    raise BackendFailed(f"router {self.name}: restart queue limit reached")
+                self.restart_waiters += 1
+                try:
+                    while self.draining and self.restart_operation is operation:
+                        # Release the accounting lock before socket writes.
+                        self.use_changed.release()
+                        try:
+                            if connected is not None and not connected():
+                                raise ClientDisconnected()
+                            if on_wait is not None and not on_wait():
+                                raise ClientDisconnected()
+                        finally:
+                            self.use_changed.acquire()
+                        if self.draining and self.restart_operation is operation:
+                            self.use_changed.wait(tick)
+                    if connected is not None and not connected():
+                        raise ClientDisconnected()
+                finally:
+                    self.restart_waiters -= 1
+                if operation["error"]:
+                    raise BackendFailed(operation["error"])
+                # A successful old generation may be followed by another drain;
+                # join that operation before admission, never cross its barrier.
+            if operation is not None and operation["error"]:
+                raise BackendFailed(operation["error"])
+            self.inflight += 1
+        try:
+            yield
+        finally:
+            with self.use_changed:
+                self.inflight -= 1
+                self.last_used = time.monotonic()
+                self.use_changed.notify_all()
+            self.reconcile_cancelled()
+
+    def _quiescence(self):
+        if self.proc is not None and self.proc.poll() is not None:
+            return True  # confirmed process exit, not an HTTP health inference
+        conn, resp = self.upstream.request("GET", "/internal/request-lifecycle", timeout=0.5)
+        try:
+            facts = json.loads(resp.read())
+            return (resp.status == 200 and facts.get("protocol") == "strata-lifecycle-v1" and
+                    facts.get("quiescent") is True)
+        finally:
+            resp.close()
+            conn.close()
+
+    def reconcile_cancelled(self):
+        """One bounded probe with admission closed, outside residency/lifecycle locks."""
+        with self.use_changed:
+            if self.draining or self.recovering or self.inflight or not self.cancel_pending:
+                return
+            self.recovering = True
+        try:
+            if self._quiescence():
+                with self.use_changed:
+                    self.cancel_pending.clear()
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            log(f"supervisor {self.name}: cancellation reconciliation lacks proof because {type(exc).__name__}: {exc}")
+        finally:
+            with self.use_changed:
+                self.recovering = False
+                self.use_changed.notify_all()
+
+    @contextlib.contextmanager
+    def _warmup_use(self, operation):
+        """Reserve nested warm-up without reentering the external admission barrier."""
+        with self.use_changed:
+            if operation is not None and (not self.draining or self.restart_operation is not operation):
+                raise BackendFailed(f"supervisor {self.name}: stale internal warm-up operation")
+            if operation is None and self.draining and not self.inflight:
+                raise BackendFailed(f"supervisor {self.name}: unowned warm-up during restart")
+            self.inflight += 1
+        try:
+            yield
+        finally:
+            with self.use_changed:
+                self.inflight -= 1
+                self.last_used = time.monotonic()
+                self.use_changed.notify_all()
+
+    def control_connection(self, upstream):
+        """Pin one connected TCP socket to the current lifecycle, without locked I/O.
+
+        A stop/spawn racing connect invalidates the socket before any control body
+        is sent. After validation TCP itself pins the old backend: no reconnect,
+        start or replay is allowed, even if that process exits mid-control.
+        """
+        with self.lock:
+            epoch = self.lifecycle_epoch
+        conn = upstream.connect(timeout=2.0)
+        try:
+            conn.connect()
+            with self.lock:
+                if self.lifecycle_epoch != epoch:
+                    raise BackendFailed(f"supervisor {self.name}: control cancelled because backend lifecycle changed")
+            # Bound only TCP connect. Token-count/control roundtrips retain their
+            # original unlimited read/write policy, outside lifecycle locks.
+            conn.sock.settimeout(None)
+            return conn
+        except Exception:
+            conn.close()
+            raise
+
+    def restart(self):
+        """Deduplicate a model-scoped administrative drain/reload."""
+        with self.use_changed:
+            while self.recovering:
+                self.use_changed.wait(0.1)
+            if self.draining:
+                return self.restart_operation
+            operation = {"done": threading.Event(), "error": None, "phase": "draining"}
+            self.restart_operation = operation
+            self.draining = True
+        threading.Thread(target=self._restart, args=(operation,), daemon=True).start()
+        return operation
+
+    def _restart(self, operation):
+        try:
+            while True:
+                with self.use_changed:
+                    if not self.inflight:
+                        break
+                    self.use_changed.wait(5.0)
+                    active = self.inflight
+                if active:
+                    state = self.probe()
+                    log(f"supervisor {self.name}: drain waiting for {active} admitted requests; "
+                        f"backend state={state}; no generation deadline or replay")
+                    if state == "failed":
+                        raise BackendFailed(f"supervisor {self.name}: drain aborted because backend "
+                                            f"explicitly failed ({self.failure_note}); not stopping active work")
+            with self.use_changed:
+                unresolved = bool(self.cancel_pending)
+            if unresolved:
+                if not self._quiescence():
+                    raise BackendFailed(f"supervisor {self.name}: closed-admission recovery lacks backend quiescence proof")
+                with self.use_changed:
+                    self.cancel_pending.clear()
+            operation["phase"] = "loading"
+            # Preserve the established residency -> supervisor lock order.
+            residency = self.residency._lock if self.residency else contextlib.nullcontext()
+            with residency:
+                if self.residency:
+                    for other in self.residency._members:
+                        if other is not self and (other.busy or other.probe() != "down"):
+                            raise Occupied(f"router {self.name}: restart cannot evict {other.name}")
+                with self.lock:
+                    if not self._stop_locked("router admin requested graceful restart"):
+                        raise RuntimeError(f"router {self.name}: supervisor could not stop backend")
+                    self._spawn()
+            self._restart_ready()
+            self.warm_up(restart_operation=operation)
+        except Exception as exc:
+            operation["error"] = f"router {self.name}: restart failed: {exc}"
+            log(operation["error"])
+        finally:
+            with self.use_changed:
+                self.draining = False
+                self.last_used = time.monotonic()
+                operation["done"].set()
+                self.use_changed.notify_all()
+
+    def _restart_ready(self):
+        deadline = time.monotonic() + self.load_budget
+        while True:
+            state = self.probe()
+            if state == "healthy":
+                return
+            if state == "down" and self.proc is not None and self.proc.poll() is None:
+                state = "loading"
+            if state in ("failed", "down"):
+                raise BackendFailed(f"supervisor {self.name}: replacement backend state={state}; "
+                                    f"{self.failure_note}; see {self.backend_log}")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise BackendFailed(f"supervisor {self.name}: replacement readiness budget exhausted; "
+                                    f"see {self.backend_log}")
+            # Startup may not have bound its port yet. A living child is loading.
+            threading.Event().wait(min(0.5, remaining))
+
+    # Prompt sizes for the graduated entry, in tokens. Three steps, each about
+    # four times the last, so the card climbs rather than jumps.
+    WARMUP_TOKENS = (256, 1024, 4096)
+    # Per step. A warm-up that cannot finish promptly is not worth waiting for:
+    # the model is already healthy and the caller is queued behind this.
+    WARMUP_TIMEOUT = 20.0
+    # Roughly, for this filler and these tokenizers. The exact count does not
+    # matter -- what matters is that the three steps differ by a factor each.
+    WARMUP_CHARS_PER_TOKEN = 4
+
+    def warm_up(self, *, restart_operation=None) -> None:
+        """Take a freshly loaded backend up to speed gradually, once.
+
+        WHY THIS IS A STAGE AND NOT A WORKAROUND. A card sitting idle draws
+        about 12 W at 210 MHz; the first real request is usually a long prefill,
+        which lights every SM at once -- MEASURED on vinet's RTX 3090 Ti, 12 W
+        and 210 MHz to 422 W and 1800 MHz inside two seconds. These cards are
+        five and six years old. Arriving at full power in one step is what
+        stresses the supply rails and the card's own regulators, and it is
+        avoidable for the price of a few seconds once per load, after which
+        serial work proceeds at full rate with no further cost.
+
+        That card also fell off the bus (Xid 79) twice during exactly such a
+        jump, which is what prompted this. It is now capped at 300 W by a
+        systemd unit and the falls stopped, so this is NOT the fix for that
+        fault and must not be read as one -- it is the gentler entry that any
+        ageing card deserves, and it applies to every engine behind the router
+        rather than to the one that misbehaved.
+
+        Runs once per tenancy. A failure here is logged and ignored: a model
+        that works is better than a model refused because its warm-up timed
+        out, and nothing downstream depends on the warming having happened.
+
+        Held inside use(), which is load-bearing in both directions -- it stops
+        the idle watchdog from reaping the backend mid-warm-up, and it is why
+        last_used ends up stamped. That stamp is deliberate and costs nothing:
+        probe() has just stamped it on the same transition anyway, so the idle
+        clock starts from "ready to serve" either way.
+        """
+        # Read before locking. After the first call this is the common path --
+        # every admitted request passes through here -- and the race with the
+        # writer below is benign because the lock re-checks.
+        if self.warmed:
+            return
+        with self.use_lock:
+            if self.warmed:
+                return
+            # Claimed before the work, not after: a warm-up that fails must not
+            # be retried by every subsequent request for the life of the load.
+            self.warmed = True
+
+        started = time.monotonic()
+        done: list[int] = []
+        try:
+            # Restart owns its new tenancy; ordinary readiness owns an already
+            # admitted request. Neither may reenter admission after drain begins.
+            # Both remain counted and protected until warm-up finishes.
+            with self._warmup_use(restart_operation):
+                model = self._warmup_model_id()
+                for tokens in self.WARMUP_TOKENS:
+                    body = json.dumps({
+                        "model": model,
+                        "max_tokens": 1,
+                        "messages": [{"role": "user",
+                                      "content": "warm " * (tokens * self.WARMUP_CHARS_PER_TOKEN
+                                                            // 5)}],
+                    }).encode()
+                    conn, resp = self.upstream.request(
+                        "POST", "/v1/chat/completions", body,
+                        {"Content-Type": "application/json"}, self.WARMUP_TIMEOUT)
+                    try:
+                        resp.read()
+                        if resp.status >= 400:
+                            raise RuntimeError(f"{resp.status} at {tokens} tokens")
+                    finally:
+                        conn.close()
+                    done.append(tokens)
+        except (OSError, RuntimeError, ValueError) as exc:
+            log(f"  {self.name}: warm-up stopped after {done or 'no'} steps "
+                f"({type(exc).__name__}: {exc}); serving anyway")
+            return
+        log(f"  {self.name}: warmed up {done} tokens in "
+            f"{time.monotonic() - started:.1f}s")
+
+    def _warmup_model_id(self) -> str:
+        """The name this backend answers to, asked rather than assumed.
+
+        ninfer-serve validates the request's `model` against the artifact's own
+        identity and refuses anything else with model_not_found; llama-server
+        ignores the field entirely. Asking /v1/models covers both without the
+        router having to know which engine it started. The canonical name is
+        the fallback, which is what a correctly configured launcher sets its
+        --model-id to anyway.
+        """
+        try:
+            conn, resp = self.upstream.request("GET", "/v1/models", timeout=5.0)
+            try:
+                data = json.loads(resp.read() or b"{}")
+            finally:
+                conn.close()
+            ident = (data.get("data") or [{}])[0].get("id")
+            if isinstance(ident, str) and ident:
+                return ident
+        except (OSError, ValueError, AttributeError, IndexError, TypeError):
+            pass
+        return self.name
+
+    def stop(self, reason: str, force: bool = False) -> bool:
+        """Stop this backend. False means it is in use and was left alone.
+
+        The single kill path, shared by the idle watchdog and by residency
+        eviction, so there is one answer to "how does a backend die" and one
+        place where a busy one is protected.
+
+        `force` skips that protection, and exists for one case only: a backend
+        that has FAILED. It can serve nobody, so the requests "in use" of it are
+        waiting on something that will not come; leaving it up would only keep
+        them waiting.
+        """
+        with self.lock:
+            with self.use_lock:
+                if self.draining or self.recovering:
+                    return False
+                return self._stop_locked(reason, force)
+
+    def _stop_locked(self, reason: str, force: bool = False) -> bool:
+        """stop()'s body, for callers that already hold self.lock."""
+        # Under the lock that starts things: a request may have arrived
+        # between the caller's decision and here.
+        with self.use_lock:
+            if (self.inflight or self.cancel_pending) and not force:
+                return False
+        self.lifecycle_epoch = getattr(self, "lifecycle_epoch", 0) + 1
+        pid = self.backend_pid()
+        if pid is None:
+            # Nothing there. The caller's goal is met either way, and
+            # clearing proc lets the next request start it again.
+            self.proc = None
+            self.started_at = None
+            self.healthy_since = None
+            self.healthy_pid = None
+            self.warmed = False
+            return True
+        log(f"{self.name}: {reason}; stopping pid {pid}")
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError as exc:
+            log(f"  {self.name}: cannot signal {pid}: {exc}")
+            return False
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if self.backend_pid() != pid:
+                break
+            time.sleep(0.5)
+        else:
+            log(f"  {self.name}: pid {pid} ignored SIGTERM, sending SIGKILL")
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        # begin() and ensure() only spawn `if self.proc is None`, so
+        # without this the backend could never be started again. Reap it
+        # first where we are the parent: dropping the Popen without
+        # wait() leaves a zombie for as long as the router runs, which is
+        # exactly what this stop was meant to stop being.
+        if self.proc is not None and self.proc.pid == pid:
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                log(f"  {self.name}: pid {pid} not reaped within 5 s")
+        self.proc = None
+        self.started_at = None
+        self.healthy_since = None
+        self.healthy_pid = None
+        self.warmed = False
+        self.last_used = time.monotonic()
+        log(f"  {self.name}: stopped; the next request will load it again")
+        return True
+
+    def stop_if_idle(self) -> bool:
+        """Stop the backend if nothing has used it for idle_timeout seconds."""
+        self.reconcile_cancelled()
+        with self.use_lock:
+            if self.inflight:
+                # A waiting request restarts a failed backend itself, via begin().
+                return False
+        # A failed backend holds the card and serves nobody: stop it now, not after
+        # idle_timeout. Checked before the timeout so it applies even with the watchdog's
+        # timeout disabled.
+        if self.probe() == "failed":
+            return self.stop(f"backend failed ({self.failure_note})")
+        if self.idle_timeout <= 0:
+            return False
+        with self.use_lock:
+            if self.inflight:
+                return False
+            idle = time.monotonic() - self.last_used
+        if idle < self.idle_timeout:
+            return False
+        # 'loading' means a cold map is in flight. The watchdog will not throw
+        # that away: nothing is being displaced, so the only effect would be to
+        # make the next request start the same load over. Residency eviction
+        # judges this differently, and deliberately -- see Residency.admitting.
+        if self.probe() != "healthy":
+            return False
+        return self.stop(f"idle for {idle / 60:.0f} min")
+
+    # `loading weights 50.9% | 7.99 GiB/15.7 GiB | 345.7 MiB/s | ETA 22.9s`, as ninfer
+    # writes it. Only the first two groups are taken: the rate and the ETA are the
+    # engine's own instantaneous figures and go stale the moment the line does, while
+    # done-of-total stays true however old the line is.
+    _ENGINE_PROGRESS = re.compile(
+        r"loading weights\s+([\d.]+)%\s*\|\s*([\d.]+)\s*([KMGT]i?B)\s*/\s*([\d.]+)\s*([KMGT]i?B)")
+    _ENGINE_READY = re.compile(r"weights ready\s*\|\s*([\d.]+)\s*([KMGT]i?B)")
+    _UNITS = {"KB": 10**3, "MB": 10**6, "GB": 10**9, "TB": 10**12,
+              "KiB": 2**10, "MiB": 2**20, "GiB": 2**30, "TiB": 2**40}
+
+    def _engine_progress(self) -> tuple[int, int] | None:
+        """(done, total) in bytes from the backend's own log, or None.
+
+        WHY THIS IS PREFERRED OVER VmRSS. For a GPU engine the resident set is not a
+        progress measure at all: ninfer reads a slab of weights into host memory, uploads
+        it to the card and frees it, so RSS rises AND FALLS. Measured from this router's
+        own journal during a single start with no restart -- 2 GiB, 3 GiB, 3 GiB, 1 GiB,
+        1 GiB. The owner read that as the bar starting over, and a round of investigation
+        went into a restart that had never happened.
+
+        The engine meanwhile writes the truth to its own log, with a percentage, bytes
+        done of total, a rate and an ETA. Reading the tail of that is both simpler and
+        honest.
+
+        Only the last matching line counts, and `weights ready` wins over any progress
+        line before it: a log accumulates across restarts, so an early line from a
+        previous load would otherwise be reported as the current one.
+        """
+        # Read from where the CURRENT run starts, not from a fixed tail. A log keeps growing
+        # all session -- throughput lines every five seconds -- so the load lines sink
+        # steadily away from the end. Measured on the first real log tried: the last
+        # `weights ready` sat 67,700 bytes from the end, just past a 64 KiB window, so a
+        # fixed tail found nothing and silently fell back to RSS. The size of the miss is
+        # not the point; that it grows without bound is.
+        try:
+            with open(self.backend_log, "rb") as fh:
+                size = fh.seek(0, os.SEEK_END)
+                # Enough to cover a load and the chatter after it, bounded so a log that has
+                # run for days is not read whole on every keep-alive tick.
+                fh.seek(max(0, size - 4 * 1024 * 1024))
+                blob = fh.read().decode("utf-8", "replace")
+        except OSError:
+            return None
+        # Only the newest run: an engine restart leaves the previous load's lines behind it,
+        # and those would otherwise be read as the current one.
+        start = blob.rfind("starting engine")
+        tail = blob[start:] if start >= 0 else blob
+
+        done = total = 0
+        for line in tail.splitlines():
+            ready = self._ENGINE_READY.search(line)
+            if ready:
+                size = self._to_bytes(ready.group(1), ready.group(2))
+                done = total = size
+                continue
+            match = self._ENGINE_PROGRESS.search(line)
+            if match:
+                done = self._to_bytes(match.group(2), match.group(3))
+                total = self._to_bytes(match.group(4), match.group(5))
+        return (done, total) if total else None
+
+    @classmethod
+    def _to_bytes(cls, number: str, unit: str) -> int:
+        return int(float(number) * cls._UNITS.get(unit, 1))
+
+    def progress(self) -> str:
+        """A line a human can act on, instead of a request that hangs."""
+        rss = 0
+        age_s = 0.0
+        pid = self.backend_pid()
+        if pid is not None:
+            d = f"/proc/{pid}"
+            try:
+                for line in open(d + "/status"):
+                    if line.startswith("VmRSS"):
+                        rss = int(line.split()[1]) * 1024
+                        break
+                # Take the age from the process, not from when this router
+                # happened to start it: the backend outlives router restarts,
+                # and a remembered timestamp then reports a load that began
+                # half an hour ago as having just started.
+                fields = open(d + "/stat").read().rsplit(") ", 1)[1].split()
+                hz = os.sysconf("SC_CLK_TCK")
+                uptime = float(open("/proc/uptime").read().split()[0])
+                age_s = uptime - int(fields[19]) / hz
+            except (OSError, ValueError, IndexError):
+                pass
+        total = self.weights_bytes()
+        mins = age_s / 60 if age_s > 0 else (
+            (time.monotonic() - self.started_at) / 60 if self.started_at else 0)
+
+        # The engine's own account first: it knows what it has read, where RSS only knows
+        # what is currently resident. Falls through to the estimate below when the backend
+        # does not report progress -- llama.cpp logs `load_model: loading model` and then
+        # `model loaded` with nothing in between, so it stays on the old path.
+        reported = self._engine_progress()
+        if reported:
+            done, grand = reported
+            pct = 100.0 * done / grand
+            rate = done / max(mins, 0.1)
+            left = (grand - done) / rate if rate > 0 else 0
+            return (f"loading: {done / 2**30:.1f} of {grand / 2**30:.1f} GiB "
+                    f"({pct:.0f}%), {mins:.0f} min elapsed, about {left:.0f} min left")
+
+        if total and rss:
+            pct = 100.0 * rss / total
+            # rate is bytes per minute, so the remainder is already minutes.
+            rate = rss / max(mins, 0.1)
+            left = (total - rss) / rate if rate > 0 else 0
+            return (f"loading: {rss / 2**30:.0f} of {total / 2**30:.0f} GiB "
+                    f"({pct:.0f}%), {mins:.0f} min elapsed, about {left:.0f} min left")
+        if rss:
+            return f"loading: {rss / 2**30:.0f} GiB read, {mins:.0f} min elapsed"
+        return f"starting, {mins:.0f} min elapsed"
+
+    def _open_backend_log(self):
+        """Append-open the backend's log, saying what to fix if it cannot.
+
+        The directory belongs to root and is made by tmpfiles.d/dflash.conf,
+        because a systemd --user service cannot create anything under
+        /var/log itself. Failing here with the reason beats failing later
+        with a traceback about a missing directory.
+        """
+        try:
+            return open(self.backend_log, "ab", buffering=0)
+        except OSError as exc:
+            raise RuntimeError(
+                f"cannot write {self.backend_log}: {exc}. Install "
+                f"tmpfiles.d/dflash.conf into /etc/tmpfiles.d and run "
+                f"`systemd-tmpfiles --create`, or pass --backend-log") from exc
+
+    # A backend that died sooner than this after being started is treated as a
+    # broken launcher rather than a casualty; see _spawn.
+    MIN_HEALTHY_RUN = 10.0
+
+    def _spawn(self) -> None:
+        """Start the launcher. Caller holds self.lock and residency."""
+        if not self.autostart:
+            raise RuntimeError(
+                f"llama-server is not running on {self.upstream.addr} "
+                f"and --no-autostart was given")
+        if self.proc is not None and self.proc.poll() is not None:
+            # The child died without us stopping it -- OOM-killed, crashed, or
+            # killed by hand. Reap it and clear the handle, or every later
+            # request for this model would be refused for the life of the
+            # router: the guard below used to be permanent, which on this host
+            # means one oomd kill silently retires a model until a restart.
+            code = self.proc.returncode
+            ran = time.monotonic() - (self.started_at or time.monotonic())
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            self.proc = None
+            self.started_at = None
+            if ran < self.MIN_HEALTHY_RUN:
+                # Died almost immediately: the launcher itself is broken, and
+                # restarting in a loop would only bury the reason.
+                raise RuntimeError(
+                    f"llama-server exited with code {code} after "
+                    f"{ran:.0f}s; see {self.backend_log}")
+            log(f"{self.name}: previous backend exited with code {code} "
+                f"after {ran / 60:.0f} min; starting a fresh one")
+        if self.proc is None:
+            self.lifecycle_epoch = getattr(self, "lifecycle_epoch", 0) + 1
+            log(f"{self.name}: starting backend: {self.launcher}")
+            logfile = self._open_backend_log()
+            self.proc = subprocess.Popen(
+                [self.launcher], stdout=logfile,
+                stderr=subprocess.STDOUT, start_new_session=True)
+            self.started_at = time.monotonic()
+            # A new process is a new tenancy: the anchor must not survive from
+            # the one this replaces, or the floor would be judging the wrong
+            # lifetime.
+            self.healthy_since = None
+            self.healthy_pid = None
+            self.warmed = False
+
+    def start_if_down(self, allow_restart: bool = True) -> bool:
+        """Start this backend if it is not running, evicting the other model.
+
+        The one place a start is decided, so both begin() and ensure() get the
+        same residency rule and two requests for two different models cannot
+        both win.
+
+        Lock order is residency, then self.lock, and never the reverse: the
+        eviction inside admitting() takes the OTHER supervisor's lock, so a
+        thread that already held its own would be able to deadlock against a
+        thread doing the mirror image.
+        """
+        if self.probe() not in ("down", "failed"):
+            return False
+        residency = self.residency
+        if residency is None:              # single model, or not yet wired
+            with self.lock:
+                restarted = self._replace_failed_locked(allow_restart)
+                if self.probe() == "down":
+                    self._spawn()
+            return restarted
+        with residency.admitting(self):
+            with self.lock:
+                # Re-check: the wait for residency may have been long enough
+                # for another thread to have started this very model.
+                restarted = self._replace_failed_locked(allow_restart)
+                if self.probe() == "down":
+                    self._spawn()
+        return restarted
+
+    def _replace_failed_locked(self, allow_restart: bool = True) -> bool:
+        """Stop a failed backend so the caller can start a fresh one. Holds self.lock.
+
+        Forced, because the request that got here is itself "in use" of the
+        backend and would otherwise be what keeps the dead process alive.
+
+        Returns whether it restarted. Raises BackendFailed instead when the restart limits say another
+        load would only repeat the failure: the caller has already restarted it once (`allow_restart`
+        False), or the model has used its RESTART_LIMIT restarts within RESTART_WINDOW.
+        """
+        if self.probe() != "failed":
+            return False
+        if self.draining:
+            raise BackendFailed(f"supervisor {self.name}: admin drain prevents automatic replacement")
+        if not allow_restart:
+            log(f"{self.name}: refused — failed again after the restart this request made "
+                f"({RESTART_PER_REQUEST} per request); {self.failure_note}")
+            raise BackendFailed(
+                f"{self.name}: the engine reported itself unavailable again after a restart "
+                f"({self.failure_note})")
+        now = time.monotonic()
+        while self.restart_times and now - self.restart_times[0] > RESTART_WINDOW:
+            self.restart_times.popleft()
+        if len(self.restart_times) >= RESTART_LIMIT:
+            log(f"{self.name}: refused — {len(self.restart_times)} automatic restarts in the last "
+                f"{RESTART_WINDOW // 60} min (limit {RESTART_LIMIT}); {self.failure_note}")
+            raise BackendFailed(
+                f"{self.name}: the engine reported itself unavailable again after "
+                f"{len(self.restart_times)} restarts in {RESTART_WINDOW // 60} min; not loading it "
+                f"again until the window clears ({self.failure_note})")
+        self.restart_times.append(now)
+        self._stop_locked(f"backend failed ({self.failure_note}); restarting it "
+                          f"(restart {len(self.restart_times)} of {RESTART_LIMIT} in "
+                          f"{RESTART_WINDOW // 60} min)", force=True)
+        return True
+
+    def begin(self, wait: float, allow_restart: bool = True) -> bool:
+        """Start the backend if it is down, then wait only briefly.
+
+        Unlike ensure(), this never blocks for the length of a load. It exists
+        so a chat request can answer straight away with a progress line.
+
+        Returns whether this call restarted a failed backend, so a caller that
+        loops can allow itself only one (RESTART_PER_REQUEST).
+        """
+        if self.probe() == "healthy":
+            return False
+        restarted = self.start_if_down(allow_restart)
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline:
+            if self.probe() == "healthy":
+                return restarted
+            time.sleep(0.5)
+        return restarted
+
+    def ensure(self) -> None:
+        """Block until llama-server answers /health, starting it if allowed.
+
+        The polling loop deliberately holds no lock. It used to hold self.lock
+        for the whole load budget -- up to half an hour -- which would now also
+        have meant holding it across a residency eviction and inverting the
+        lock order. Nothing is lost: start_if_down() re-checks under the lock,
+        so concurrent callers still cannot spawn twice.
+        """
+        state = self.probe()
+        if state == "healthy":
+            return
+        deadline = time.monotonic() + self.load_budget
+        last_report = 0.0
+        restarts = 0
+        while time.monotonic() < deadline:
+            state = self.probe()
+            if state == "healthy":
+                log(f"{self.name}: backend is healthy")
+                return
+            if state in ("down", "failed"):
+                restarts += self.start_if_down(restarts < RESTART_PER_REQUEST)
+            now = time.monotonic()
+            if now - last_report > 30:
+                last_report = now
+                log(f"{self.name}: backend state={state}, "
+                    f"{int(deadline - now)}s of load budget left")
+            time.sleep(1.0)
+        raise RuntimeError(
+            f"llama-server did not become healthy within "
+            f"{self.load_budget:.0f}s (last state: {state}); "
+            f"see {self.backend_log}")
+
+
+def log(msg: str) -> None:
+    print(f"[{rfc3339now()}] {msg}", file=sys.stderr, flush=True)
+
+
+def _safe_filename(name: str) -> str:
+    """A canonical model name reduced to something safe in a path."""
+    return re.sub(r"[^A-Za-z0-9._-]", "-", name)
+
+
+class ModelRecord:
+    """One model this router serves: its names, its backend, its supervisor."""
+
+    def __init__(self, entry: dict, where: str, index: int, cfg):
+        def bad(msg: str):
+            return ConfigError(f"{where}: model #{index}: {msg}")
+
+        if not isinstance(entry, dict):
+            raise bad("expected an object")
+
+        names = entry.get("names")
+        if not isinstance(names, list) or not names:
+            raise bad("'names' must be a non-empty list of strings")
+        for n in names:
+            if not isinstance(n, str) or not n.strip():
+                raise bad(f"'names' contains {n!r}, which is not a name")
+        self.names = [n.strip() for n in names]
+        # The first name is what the world is told and what llama-server was
+        # launched with (--alias). The rest are accepted on the way in only.
+        self.canonical = self.names[0]
+
+        backend = entry.get("backend")
+        if not isinstance(backend, str) or ":" not in backend:
+            raise bad("'backend' must be a \"host:port\" string")
+        try:
+            self.backend = Upstream(backend)
+        except ValueError as exc:
+            raise bad(f"'backend' {backend!r}: {exc}") from None
+
+        launcher = entry.get("launcher")
+        if not isinstance(launcher, str) or not launcher.strip():
+            raise bad("'launcher' must be the path of a script that starts "
+                      "llama-server")
+        self.launcher = os.path.expanduser(launcher.strip())
+
+        # Cosmetic metadata, reported through /api/tags and /api/show. All
+        # optional: a model that says nothing about itself is described by its
+        # own name rather than by a guess borrowed from another model.
+        self.family = entry.get("family") or self.canonical
+        self.architecture = entry.get("architecture") or ""
+        self.param_size = entry.get("param_size") or ""
+        self.quant = entry.get("quant") or ""
+        self.size = entry.get("size") or 0
+
+        # Whether this model may think, and how the backend is told so.
+        #
+        # This belongs HERE and not in the gateway, which sees these hosts as
+        # ordinary OpenAI providers and has no business knowing about jinja
+        # kwargs. The router is the layer that knows which model it is running.
+        #
+        # llama-server offers two levers and they are not equivalent
+        # (server-common.cpp:1330-1400):
+        #
+        #   chat_template_kwargs.enable_thinking=false  the template never opens
+        #                                               a thinking block
+        #   reasoning_budget_tokens=0                   the block opens and is cut
+        #                                               off at once, and only if
+        #                                               the template has thinking
+        #                                               tags at all
+        #
+        # Both are sent when thinking is off, because not starting beats being
+        # stopped and the second covers a template that ignores the kwarg.
+        #
+        # null (the default) means "leave the request alone", so a model whose
+        # thinking is wanted is not touched and a client that asks for it still
+        # gets it.
+        self.thinking = entry.get("thinking")
+        # The model's context window in tokens, ONLY where it is known. Absent means the router does
+        # not guess: the size guard is disabled for this model and the engine decides, as before.
+        context = entry.get("context")
+        if context is not None and (not isinstance(context, int) or isinstance(context, bool)
+                                    or context <= 0):
+            raise bad(f"'context' must be a positive integer number of tokens, got {context!r}")
+        self.context: int | None = context
+        if self.thinking is not None and not isinstance(self.thinking, bool):
+            raise bad("'thinking' must be true, false, or absent")
+
+        # ollama treats the digest as an identity; two models sharing one would
+        # make `ollama list` show them as the same blob. Derived from the name
+        # so it is stable across restarts and distinct per model.
+        self.digest = hashlib.sha256(self.canonical.encode()).hexdigest()
+
+        # A stable modified_at: reporting "now" on every call makes
+        # `ollama list` print "Less than a second ago" forever.
+        mtime_from = entry.get("mtime_from")
+        stamp = None
+        if isinstance(mtime_from, str) and mtime_from.strip():
+            try:
+                stamp = os.stat(os.path.expanduser(mtime_from)).st_mtime
+            except OSError:
+                stamp = None
+        self.modified_at = (
+            datetime.fromtimestamp(stamp, timezone.utc).isoformat()
+            .replace("+00:00", "Z") if stamp else rfc3339now())
+
+        self.backend_log = os.path.join(
+            cfg.log_dir, f"{_safe_filename(self.canonical)}.log")
+        self.supervisor = BackendSupervisor(
+            self.canonical, self.backend, self.launcher, not cfg.no_autostart,
+            cfg.load_budget, cfg.idle_timeout, self.backend_log)
+
+        # The window the size guard may act on. The registry's `context` is the declaration; the
+        # launcher's own window VETOES it when the two disagree. A registry window smaller than the
+        # real one would make the guard refuse prompts that fit — the one way it can break its
+        # contract — and nothing ties the two together: QWEN_CTX or NINFER_CTX can move the launcher
+        # without anyone touching models.json. Off is the safe direction: the guard is one-sided, so
+        # disabling it only loses the early refusal; the engine still refuses what does not fit.
+        self.guard_context: int | None = None
+        if self.context is not None:
+            actual = launcher_window(self.launcher)
+            if actual == self.context:
+                self.guard_context = self.context
+            else:
+                log(f"{self.canonical}: size guard OFF — models.json declares context "
+                    f"{self.context:,} but {self.launcher} --print-cmd "
+                    + (f"passes {actual:,}" if actual is not None else "shows no readable window")
+                    + "; the engine will decide every size")
+
+    def weights_size(self) -> int:
+        """Bytes on disk, asked of the launcher and cached there."""
+        return self.size or self.supervisor.weights_bytes()
+
+
+class ModelSet:
+    """Every model this router serves, indexed by every name each answers to."""
+
+    def __init__(self, records: list[ModelRecord], where: str,
+                 min_residency: float = 0.0):
+        self.records = records
+        self.by_name: dict[str, ModelRecord] = {}
+        owner: dict[str, int] = {}
+        for i, rec in enumerate(records):
+            for name in rec.names:
+                if name in self.by_name:
+                    raise ConfigError(
+                        f"{where}: the name {name!r} is claimed by model "
+                        f"#{owner[name]} ({self.by_name[name].canonical!r}) "
+                        f"and again by model #{i} ({rec.canonical!r})")
+                self.by_name[name] = rec
+                owner[name] = i
+        seen: dict[str, str] = {}
+        for rec in records:
+            addr = rec.backend.addr
+            if addr in seen:
+                raise ConfigError(
+                    f"{where}: {seen[addr]!r} and {rec.canonical!r} both use "
+                    f"backend {addr}; each model needs its own llama-server "
+                    f"port, and backend_pid() tells them apart by --port")
+            seen[addr] = rec.canonical
+
+        # The set of models IS the residency domain: exactly these compete for
+        # the one slot in memory.
+        self.residency = Residency(min_residency)
+        for rec in records:
+            self.residency.register(rec.supervisor)
+
+    def get(self, name) -> ModelRecord | None:
+        if not isinstance(name, str):
+            return None
+        return self.by_name.get(name.split(":", 1)[0])
+
+    def __iter__(self):
+        return iter(self.records)
+
+    def __len__(self):
+        return len(self.records)
+
+
+def load_models(path: str, cfg) -> ModelSet:
+    """Read the models file, or explain what is wrong with it and stop."""
+    try:
+        with open(path) as f:
+            raw = json.load(f)
+    except FileNotFoundError:
+        raise ConfigError(
+            f"{path}: no such file. It lists the models this router serves; "
+            f"install config/models.json from the repository into "
+            f"~/.config/dflash/, or pass --models") from None
+    except OSError as exc:
+        raise ConfigError(f"{path}: {exc}") from None
+    except ValueError as exc:
+        raise ConfigError(f"{path}: not valid JSON: {exc}") from None
+
+    if not isinstance(raw, list) or not raw:
+        raise ConfigError(f"{path}: expected a non-empty list of models")
+    records = [ModelRecord(entry, path, i, cfg) for i, entry in enumerate(raw)]
+    return ModelSet(records, path, getattr(cfg, "min_residency", 0.0))
+
+
+class Occupied(Exception):
+    """Another model is loaded and in use, so this one cannot be started."""
+
+
+class Residency:
+    """At most one model loaded at a time.
+
+    A memory limit, not a preference. Each of these models is ~183 GiB
+    resident and dflash.slice caps the stack at 280 GiB, so the second one
+    does not fit. It was tried: with the cap raised to 400 GiB both loaded,
+    reached 363.6 GiB together, and systemd-oomd killed 85 unrelated processes
+    -- because ~108 GiB of this host's memory is permanently held by tmpfs in
+    /dev/shm, which no budget that looked only at the cgroup cap accounted for.
+
+    Admission is the one moment a model may start, and it is serialised: the
+    check for who else is loaded, the eviction, and the spawn all happen under
+    one lock, so two requests for two different models cannot both conclude
+    there is room.
+    """
+
+    def __init__(self, min_residency: float = 0.0):
+        self._lock = threading.Lock()
+        self._members: list[BackendSupervisor] = []
+        self.min_residency = min_residency
+
+    def register(self, sup: BackendSupervisor) -> None:
+        self._members.append(sup)
+        sup.residency = self
+
+    @contextlib.contextmanager
+    def admitting(self, sup: BackendSupervisor):
+        """Make room for `sup`, then let the caller start it.
+
+        Raises Occupied, naming the other model, if that model is in use. It is
+        never evicted from under a request: a generation runs for minutes and
+        the caller is told to come back rather than queued behind it.
+
+        A model that is merely LOADING with nothing in flight IS evicted, and
+        this is the deliberate half of the rule. `inflight == 0` is exactly the
+        evidence that nobody is waiting on that load: whoever triggered it was
+        already answered with a progress line and went away. Refusing to
+        discard it would mean the model somebody is asking for now cannot start
+        until a load nobody wants has finished -- minutes of the machine spent
+        on the wrong model. The log says plainly that a partial load is being
+        thrown away, so the pathological case (two clients alternately
+        restarting each other's loads and neither ever finishing) is visible in
+        the journal rather than silent.
+
+        Visibility turned out not to be enough, and the case is not confined to
+        partial loads. On vinet a HEALTHY qwen was evicted for spark and spark
+        evicted for qwen 56 s later, each swap paying a ~90 s reload of 16 GiB
+        to serve seconds of generation. `min_residency` is the floor that
+        PACES that cycle rather than breaking it, and the difference is worth
+        stating: two clients that both keep retrying still swap models, but no
+        more often than once per `min_residency` plus a load, instead of once
+        per few seconds. A model that has only just become servable is left
+        alone and the other caller is told the host is occupied, which it
+        already knows how to hear -- the same Occupied path answers
+        `model_not_resident`, and the journal shows a client backing off with
+        a doubling interval. Breaking the cycle outright would need a queue,
+        which is a larger change than the one this was worth.
+        """
+        for other in tuple(self._members):
+            if other is not sup and hasattr(other, "reconcile_cancelled"):
+                other.reconcile_cancelled()
+        with self._lock:
+            for other in self._members:
+                if other is sup:
+                    continue
+                if getattr(other, "draining", False):
+                    raise Occupied(other.name)
+                state = other.probe()
+                if state == "down":
+                    continue
+                if other.busy:
+                    raise Occupied(other.name)
+                # Young and healthy: leave it alone. Deliberately NOT applied
+                # to a loading model -- discarding a load nobody waits on is
+                # the rule documented above, and protecting that would let a
+                # load nobody wants block the model somebody is asking for.
+                if state == "healthy" and self.min_residency > 0:
+                    since = other.healthy_since
+                    age = time.monotonic() - since if since else None
+                    if age is not None and age < self.min_residency:
+                        log(f"{sup.name}: not evicting {other.name}, resident "
+                            f"{age:.0f}s of {self.min_residency:.0f}s")
+                        # Second argument is how long the floor still has to
+                        # run, so the waiter can be told something true
+                        # instead of "waiting to fall idle".
+                        raise Occupied(other.name, self.min_residency - age)
+                if state == "failed":
+                    reason = (f"failed ({other.failure_note}); evicted to make "
+                              f"room for {sup.name}")
+                elif state == "loading":
+                    reason = (f"evicted to make room for {sup.name}, "
+                              f"discarding a partial load ({other.progress()}) "
+                              f"that nothing was waiting on")
+                else:
+                    reason = f"evicted to make room for {sup.name}"
+                if not other.stop(reason):
+                    # It became busy between the check and the kill. Leave it
+                    # alone; the caller is told, and nothing was started.
+                    raise Occupied(other.name)
+            yield
+
+
+class Busy(Exception):
+    """Raised when the one-request-at-a-time gate could not be entered."""
+
+
+class RequestGate:
+    """How many requests may generate at once, across every model.
+
+    A separate rule from residency, with a separate reason. Residency is about
+    how much fits in memory; this is about whether two requests overlap or
+    merely halve each other.
+
+    ON A CPU HOST THE ANSWER IS ONE, and that is where the default comes from.
+    Generation on gambetta is bound by DRAM, not by cores: the machine's read
+    ceiling is already 70% consumed by a single model generating, so a second
+    concurrent request does not overlap with the first, it halves it. That is
+    just as true of two requests for the SAME model as for different ones, which
+    is why this survives the one-model-at-a-time rule rather than being subsumed
+    by it.
+
+    ON A GPU HOST IT IS NOT ONE, and holding the width at one there is a bug
+    rather than caution. The weights sit in VRAM, llama-server batches
+    concurrent sequences into one forward pass, and the card has bandwidth to
+    spare -- the premise above does not hold. Worse, the refusal is delivered as
+    the model's own answer TEXT, so an agent that spawned two forks reads
+    "is generating right now" as a reply and carries on with it as though the
+    model had said it. That is the failure --concurrency exists to remove. The
+    backend needs matching slots (llama-server --parallel N), and those divide
+    the context N ways, so the two numbers are chosen together.
+
+    Deliberately NARROW. It is taken after the readiness check has passed, not
+    around it: a cold load answers within --ready-wait with a progress line and
+    does not hold the connection, so gating that would make one model report
+    "busy" for twenty seconds over a request that was never going to generate
+    a token.
+    """
+
+    def __init__(self, wait: float, width: int = 1):
+        self.wait = wait
+        self.width = max(1, int(width))
+        # A semaphore rather than a lock, so the width is a number instead of a
+        # structural assumption. At width 1 this behaves exactly as the lock did.
+        self._sem = threading.BoundedSemaphore(self.width)
+        self._holder: str | None = None
+        self._held = 0
+        self._bookkeeping = threading.Lock()
+
+    @property
+    def holder(self) -> str | None:
+        return self._holder
+
+    @contextlib.contextmanager
+    def hold(self, canonical: str, on_wait=None, tick: float = 5.0):
+        """Take a slot, optionally letting the caller speak while it waits.
+
+        A silent wait is what the client cannot survive. MEASURED on the GPU
+        host: one 66-second generation, and the two requests behind it sat
+        mute for the full --busy-wait and were then refused; raising the wait
+        only moves the cliff, because an HTTP client with no bytes arriving
+        gives up on its own schedule -- dario stops at about 300 s.
+        `on_wait` is called every `tick` seconds so a streaming caller can drip
+        a keep-alive into an already-open response and keep the connection
+        alive for as long as the queue really needs.
+        """
+        if on_wait is None:
+            if not self._sem.acquire(timeout=self.wait):
+                raise Busy(self._holder or "another request")
+        else:
+            deadline = time.monotonic() + self.wait
+            while True:
+                if self._sem.acquire(timeout=min(tick, max(0.0, deadline - time.monotonic()))):
+                    break
+                if time.monotonic() >= deadline:
+                    raise Busy(self._holder or "another request")
+                # A failed drip means the client has gone. Stop waiting for a
+                # slot nobody will read the answer from.
+                if not on_wait():
+                    raise Busy(self._holder or "another request")
+        with self._bookkeeping:
+            self._held += 1
+            self._holder = canonical
+        try:
+            yield
+        finally:
+            with self._bookkeeping:
+                self._held -= 1
+                # Only the last one out clears the name: with a width above one
+                # the gate is still occupied while others are generating, and
+                # reporting it as free would make the next refusal say "another
+                # request" instead of naming the model.
+                if self._held == 0:
+                    self._holder = None
+            self._sem.release()
+
+
+class InvalidThinking(ValueError):
+    """A client supplied invalid or contradictory reasoning controls."""
+
+
+class ClientDisconnected(Exception):
+    """Stop request processing after a failed keep-alive write."""
+
+
+def apply_thinking(body: bytes, rec, path: str = "") -> bytes:
+    """Put the model's thinking setting into the outgoing request.
+
+    Done here rather than in the gateway on purpose: the gateway treats these
+    hosts as ordinary OpenAI providers, and `chat_template_kwargs` is a jinja
+    detail of llama.cpp. The router is the layer that knows which model it runs.
+
+    models.json is a DEFAULT, and the client's request overrides it. The first
+    version had it the other way round, and the result was a control that could
+    not be controlled: the gateway dropped the client's setting, this overrode
+    whatever arrived, and no switch anywhere could turn thinking on or off. A
+    setting that only ever takes its built-in value is not a setting.
+
+    The client speaks `reasoning_effort` (OpenAI's field, which the gateway
+    translates Anthropic's `thinking` into). "none" means off; any other level
+    means on. Absence means the client did not say, and then the model's
+    configured default applies.
+    """
+    # Only endpoints that HAVE a chat template. An embedding has none, and
+    # neither does text completion: chat_template_kwargs there is a chat detail
+    # leaking somewhere it means nothing. Named by what qualifies rather than by
+    # what does not, so a new endpoint is excluded until someone says otherwise.
+    if path.split("?", 1)[0] not in ("/v1/chat/completions", "/api/chat", "/api/generate"):
+        return body
+    try:
+        parsed = json.loads(body)
+    except ValueError:
+        return body
+    if not isinstance(parsed, dict):
+        return body
+
+    kwargs = parsed.get("chat_template_kwargs", {})
+    if not isinstance(kwargs, dict):
+        raise InvalidThinking("chat_template_kwargs must be an object")
+    explicit = []
+    effort = None
+    levels = {"minimal", "low", "medium", "high", "xhigh", "max"}
+    for field in ("reasoning_effort", "think"):
+        value = parsed.get(field)
+        if value is None:
+            continue
+        if isinstance(value, bool):
+            want = value
+        elif isinstance(value, str):
+            token = value.strip().lower()
+            if token in levels:
+                want = True
+                if effort is not None and effort != token:
+                    raise InvalidThinking("conflicting reasoning levels")
+                effort = token
+            elif token in {"none", "off", "false", "0", "no", "disabled", ""}:
+                want = False
+            elif token in {"true", "1", "enabled", "on", "yes"}:
+                want = True
+            else:
+                raise InvalidThinking(f"invalid {field} value")
+        else:
+            raise InvalidThinking(f"{field} must be a boolean or recognised level")
+        explicit.append(want)
+
+    if "enable_thinking" in kwargs:
+        value = kwargs["enable_thinking"]
+        if not isinstance(value, bool):
+            raise InvalidThinking("enable_thinking must be boolean")
+        explicit.append(value)
+    budgets = []
+    for field in ("reasoning_budget_tokens", "thinking_budget_tokens"):
+        if field in parsed:
+            value = parsed[field]
+            if isinstance(value, bool) or not isinstance(value, int) or value < -1:
+                raise InvalidThinking(f"{field} must be an integer >= -1")
+            budgets.append(value)
+            explicit.append(value != 0)
+    if len(set(budgets)) > 1 or len(set(explicit)) > 1:
+        raise InvalidThinking("conflicting explicit reasoning controls")
+    want = explicit[0] if explicit else rec.thinking
+    if want is None:
+        return body
+    kwargs["enable_thinking"] = bool(want)
+    parsed["chat_template_kwargs"] = kwargs
+    parsed.pop("think", None)
+    if not want:
+        parsed["reasoning_budget_tokens"] = 0
+        parsed["reasoning_effort"] = "none"
+    elif effort is not None:
+        # New llama-server versions pass the level to the model's template.
+        parsed["reasoning_effort"] = effort
+    else:
+        parsed.pop("reasoning_effort", None)
+    return json.dumps(parsed).encode()
+
+
+# How many explicit cache boundaries the engine honours per request. ninfer keeps the LAST ones when
+# given more (ninfer-3090/src/serve/openai_common.cpp:164-171) — and so does this, since the deepest
+# boundaries are the valuable ones; Anthropic's own API caps block-level markers at the same four.
+CACHE_BREAKPOINT_LIMIT = 4
+
+
+def apply_cache_breakpoints(body: bytes, rec, path: str = "") -> bytes:
+    """Turn the client's `cache_control` markers into what this model's engine reads.
+
+    The gateway carries Anthropic's `cache_control` onto OpenAI content parts, unchanged, for every
+    local-router model; the engine-specific spelling belongs here, the one layer that knows which
+    engine runs the model.
+
+    ninfer reuses a prompt only from an exact checkpoint, and places none at the client's boundary
+    unless told (ninfer-3090/docs/serving.md:196-215). MEASURED on vinet, two requests sharing a
+    ~22.9k-token first part: marked with `prompt_cache_breakpoint`, the second reused 22,878 tokens and
+    answered in 132 ms; unmarked, it reused 0 and took 12.1 s. So for ninfer each marked part gets
+    `prompt_cache_breakpoint: {"mode": "explicit"}` — the last four of them — and loses
+    `cache_control`.
+
+    llama-server accepted a `cache_control` key on a part when asked live (200, normal answer) but
+    has no use for it — its prompt cache is per slot and automatic. What it would not keep is the
+    prompt: the gateway puts a marked system, assistant or tool message into part form with the
+    separators embedded in the text, which ninfer concatenates as-is and llama.cpp re-joins with
+    "\n" (common/chat.cpp:197-219), doubling them. So for llama the markers are removed and those
+    messages are folded back into the single string the gateway sent before markers were carried —
+    the request is then byte-for-byte what it was.
+    """
+    if path.split("?", 1)[0] != "/v1/chat/completions":
+        return body
+    try:
+        parsed = json.loads(body)
+    except ValueError:
+        return body
+    messages = parsed.get("messages") if isinstance(parsed, dict) else None
+    if not isinstance(messages, list):
+        return body
+    marked = [part for message in messages if isinstance(message, dict)
+              for part in (message.get("content") if isinstance(message.get("content"), list) else [])
+              if isinstance(part, dict) and "cache_control" in part]
+    if not marked:
+        return body
+
+    program = ""
+    try:
+        program = rec.supervisor.backend_program()
+    except Exception:  # an unknown engine is treated as one that cannot read the marker
+        program = ""
+
+    if program.startswith("ninfer"):
+        keep = set(map(id, marked[-CACHE_BREAKPOINT_LIMIT:]))
+        for part in marked:
+            del part["cache_control"]
+            if id(part) in keep:
+                part["prompt_cache_breakpoint"] = {"mode": "explicit"}
+        return json.dumps(parsed).encode()
+
+    for part in marked:
+        del part["cache_control"]
+    for message in messages:
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list) or not content:
+            continue
+        if not all(isinstance(p, dict) and p.get("type") == "text" and set(p) == {"type", "text"}
+                   for p in content):
+            continue
+        role = message.get("role")
+        # The gateway's own string forms: system, assistant and tool are always strings unless a
+        # marker forced parts; a user message collapses to a string only when it is one text part.
+        if role in ("system", "assistant", "tool") or (role == "user" and len(content) == 1):
+            message["content"] = "".join(p["text"] for p in content)
+    return json.dumps(parsed).encode()
+
+
+def _wants_stream(body: bytes) -> bool:
+    """Did this /v1 request ask for a streamed answer?
+
+    Parsed rather than assumed: only a streaming caller can be kept alive with
+    a drip, and opening a chunked response for a client that asked for one JSON
+    object would break it.
+    """
+    try:
+        return bool(json.loads(body).get("stream"))
+    except (ValueError, AttributeError):
+        return False
+
+
+def phase_comment(phase: dict | None = None) -> bytes:
+    """Format one keep-alive as an SSE comment that says WHICH wait this is.
+
+    The client shows a waiting line, and until now it could not tell a model
+    being loaded from a request queued behind another generation: both arrived
+    as `: waiting for a slot`. They mean different things to whoever is waiting
+    -- one has a progress figure and ends when the weights are in, the other
+    ends when somebody else's answer does -- so they are now distinguishable
+    without parsing prose:
+
+        : phase=loading model=vinet/ninfer detail=2 GiB read, 1 min elapsed
+        : phase=waiting code=model_not_resident detail=qwen holds the card
+        : phase=waiting code=model_busy detail=another request is generating
+
+    `phase` first, then machine-readable keys, then `detail=` running to the end
+    of the line as free text. A reader takes the leading space-separated
+    key=value pairs and stops at `detail`, whose value may contain anything but
+    a newline.
+
+    Still a ':' line, which the Server-Sent Events spec defines as a comment any
+    conforming parser ignores. That property is the whole reason this is safe to
+    send to clients that know nothing about it, and it must survive any change
+    here: no invented token can reach the answer.
+    """
+    fields = dict(phase or {"phase": "waiting", "code": "model_busy"})
+    name = fields.pop("phase", "waiting")
+    detail = fields.pop("detail", "")
+    parts = [f"phase={name}"]
+    parts += [f"{k}={v}" for k, v in fields.items() if v not in (None, "")]
+    if detail:
+        # Newlines would end the comment and let the rest be read as an event.
+        parts.append("detail=" + str(detail).replace("\r", " ").replace("\n", " "))
+    return (": " + " ".join(parts) + "\n\n").encode()
+
+
+class _SseKeepAlive:
+    """Keeps a queued streaming request alive by dripping into its response.
+
+    The problem this solves is not fairness, it is silence. One slot means
+    requests take turns, which is correct and is what the prompt cache makes
+    cheap -- but a client receiving no bytes cannot tell a queue from a hang and
+    gives up on its own schedule. MEASURED on the GPU host: a 66-second
+    generation, and the two requests behind it waited mutely and were refused;
+    dario's own ceiling is about 300 s. Raising the router's patience alone just
+    moves the cliff.
+
+    So the response is opened before the gate is taken, and every tick an SSE
+    comment goes down it. A ':' line is defined by the Server-Sent Events spec
+    to be ignored by any conforming parser, so nothing between here and the
+    client has to understand it, and no invented token can reach the answer.
+
+    Returns False once the client has gone, which is the signal to stop queueing
+    for a slot whose output nobody will read.
+    """
+
+    def __init__(self, handler):
+        self.h = handler
+        self.started = False
+        self.ticks = 0
+
+    def __call__(self, phase: dict | None = None) -> bool:
+        try:
+            if not self.started:
+                self.h._start_stream("text/event-stream")
+                self.started = True
+            self.ticks += 1
+            self.h._chunk(phase_comment(phase))
+            return True
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return False
+
+    def finish_with_error(self, code: str, text: str, model: str) -> None:
+        """Close an open SSE stream with an error event, not with content.
+
+        The status line went out with the first keep-alive, so the failure cannot
+        be an HTTP code any more. An `error` event is what remains, and it is
+        still a code rather than prose dressed as the model speaking.
+        """
+        try:
+            payload = json.dumps({"error": {"message": text, "type": "unavailable",
+                                            "code": code}})
+            self.h._chunk(f"event: error\ndata: {payload}\n\n".encode())
+            self.h._chunk(b"data: [DONE]\n\n")
+            self.h._end_stream()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+
+
+class _NdjsonKeepAlive:
+    """The same waiting trick for the native API, which streams NDJSON.
+
+    An SSE comment is meaningless here: `ollama run` and Studio read
+    newline-delimited JSON, so the keep-alive has to be a valid chunk. A message
+    with empty content and done=false is exactly that -- every client appends
+    nothing and keeps reading, and no invented token reaches the answer.
+
+    Needed because the drip was first wired only into the OpenAI path, and the
+    native one kept refusing: a request for a model that was not resident was
+    told "there is memory for only one model at a time on this host", which is
+    the failure the drip exists to remove.
+    """
+
+    def __init__(self, handler, model: str, generate: bool = False):
+        self.h = handler
+        self.model = model
+        self.generate = generate
+        self.started = False
+        self.ticks = 0
+
+    def _idle_chunk(self) -> bytes:
+        if self.generate:
+            body = {"model": self.model, "created_at": rfc3339now(),
+                    "response": "", "done": False}
+        else:
+            body = {"model": self.model, "created_at": rfc3339now(),
+                    "message": {"role": "assistant", "content": ""},
+                    "done": False}
+        return (json.dumps(body) + "\n").encode()
+
+    def __call__(self) -> bool:
+        try:
+            if not self.started:
+                self.h._start_stream("application/x-ndjson")
+                self.started = True
+            self.ticks += 1
+            self.h._chunk(self._idle_chunk())
+            return True
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return False
+
+    def finish_with_error(self, code: str, text: str, model: str) -> None:
+        """Close an open NDJSON stream with an error object, not with content.
+
+        ollama's clients understand a line carrying `error`; what they must not
+        be given is an assistant message that happens to describe a failure.
+        """
+        try:
+            body = {"model": model, "created_at": rfc3339now(),
+                    "error": text, "code": code, "done": True,
+                    "done_reason": "error"}
+            self.h._chunk((json.dumps(body) + "\n").encode())
+            self.h._end_stream()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+
+
+_REPEAT_RUN = re.compile(r"(.)\1{3,}", re.S)
+
+
+def _request_texts(req: dict):
+    """Every piece of text a chat request carries, from any of the three dialects.
+
+    OpenAI chat (`messages[].content` as string or parts), Anthropic messages (the same plus a
+    top-level `system` and tool_result / tool_use blocks) and native ollama chat and generate
+    (`messages`, `prompt`, `system`). Image and other non-text parts are skipped: they are not text,
+    and how many tokens an engine charges for them is its own business, not something to guess here.
+    Tool definitions are counted because they are sent to the model as part of the prompt.
+    """
+    def walk(node):
+        if isinstance(node, str):
+            yield node
+        elif isinstance(node, list):
+            for item in node:
+                yield from walk(item)
+        elif isinstance(node, dict):
+            kind = node.get("type")
+            if kind in ("image", "image_url", "input_image", "document", "input_audio"):
+                return
+            if kind == "tool_use":
+                yield json.dumps(node.get("input", {}), ensure_ascii=False)
+                return
+            for key in ("text", "content", "thinking"):
+                if key in node:
+                    yield from walk(node[key])
+    for key in ("system", "prompt"):
+        yield from walk(req.get(key))
+    yield from walk(req.get("messages"))
+    if req.get("tools"):
+        yield json.dumps(req["tools"], ensure_ascii=False)
+
+
+_WINDOW_FLAGS = ("-c", "--ctx-size", "--max-context")
+
+
+def launcher_window(launcher: str) -> int | None:
+    """The context window the launcher actually passes to its engine, or None if unreadable.
+
+    Read from `<launcher> --print-cmd`: `-c N` / `--ctx-size N` for the llama.cpp launchers,
+    `--max-context N` for ninfer, in either `--flag N` or `--flag=N` form. This is NOT a second
+    source of the window. Deriving the per-request ceiling from a command line would need each
+    engine's rules — llama.cpp divides the pool by its slots unless --kv-unified is set, ninfer has
+    its own — so the registry's `context` stays the declaration and this only vetoes it.
+    """
+    try:
+        out = subprocess.run([launcher, "--print-cmd"], capture_output=True, text=True, timeout=20)
+        argv = shlex.split(out.stdout.strip())
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    found = None
+    for i, arg in enumerate(argv):
+        flag, sep, value = arg.partition("=")
+        if flag not in _WINDOW_FLAGS:
+            continue
+        if not sep:
+            if i + 1 >= len(argv):
+                return None
+            value = argv[i + 1]
+        try:
+            found = int(value)          # the last occurrence wins, as it does for the engine
+        except ValueError:
+            return None
+    return found
+
+
+def prompt_token_floor(req: dict) -> int:
+    """A LOWER BOUND on the request's prompt tokens, without a tokenizer.
+
+    The guard below refuses only when this floor alone exceeds the window, so a refusal is never a
+    guess about the edge: it says "even counting as generously as the tokenizer could possibly allow,
+    this cannot fit". Two independent floors, taking the larger:
+
+    WORDS. Qwen's pre-tokenizer splits text at whitespace boundaries before BPE runs, and no token
+    crosses a pre-tokenizer chunk, so every whitespace-separated word costs at least one token.
+
+    BYTES / 16, after collapsing every run of four or more of one character to three. Bytes alone
+    cannot bound tokens from below: MEASURED on the Qwen3.8 tokenizer, bytes per token ranges from
+    1.86 (emoji) and 3.00 (raw transcript JSON) to 11.40 (long English words), 15.88 (box drawing)
+    and 63.98 (one character repeated). Collapsing runs removes the last two outliers — they are what
+    BPE merges hardest — and 16 then sits above every measured case.
+
+    Checked against true token counts on 28 corpora including English and Russian prose, Chinese,
+    Rust and Python source, minified code, base64, hex, URLs, Markdown tables, box drawing, emoji,
+    runs of one character and real session transcripts: the floor never exceeded the true count.
+    It REACHES it on text where every word is one token — "hello " x 20,000 is 20,000 words and
+    20,001 tokens — and that is by construction rather than luck: the word floor is exact there,
+    and the guard's strict `>` still only fires when there are more words than the window holds
+    tokens. On real conversation text the floor is weak, around a third of the truth, and
+    deliberately so: it exists to refuse what is certain, not to predict what is close.
+    """
+    texts = [t for t in _request_texts(req) if t]
+    words = sum(len(t.split()) for t in texts)
+    raw = sum(len(t.encode("utf-8")) for t in texts)
+    # Collapsing runs only ever SHRINKS the byte count, so raw // 16 caps the byte floor. When it
+    # cannot beat the word floor, skip the regex: on ordinary prose words always win, and the regex
+    # over a 4.5 MB compaction request cost 538 ms where everything else costs tens.
+    if raw // 16 <= words:
+        return words
+    nbytes = sum(len(_REPEAT_RUN.sub(r"\1\1\1", t).encode("utf-8")) for t in texts)
+    return max(words, nbytes // 16)
+
+
+def backend_error(status: int, body: bytes) -> tuple[str, str]:
+    """The backend's own code and message, rather than this router's opinion of them.
+
+    A backend that answers 400 has usually said something precise and useful -- ninfer returns
+    {"error": {"code": "context_length_exceeded", "message": "..."}} when a prompt will not fit.
+    The router used to discard all of that, reporting `backend_failed: the backend could not be
+    started: llama-server returned 400: b'{"error":...'`, which is wrong three times over: the
+    backend started fine and answered correctly, the code is replaced by one that means something
+    else entirely, and the message is a Python repr of raw bytes, truncated mid-word.
+
+    A client cannot act on that. It CAN act on "context_length_exceeded" -- by compacting and
+    retrying -- which is the whole point of the backend having said so.
+
+    Falls back to the status and a decoded prefix when the body is not the expected shape, because
+    an unparseable body is still better evidence than a fabricated code.
+    """
+    try:
+        parsed = json.loads(body.decode("utf-8", "replace"))
+        error = parsed.get("error")
+        if isinstance(error, dict):
+            code = error.get("code") or error.get("type") or f"http_{status}"
+            message = error.get("message") or ""
+            if message:
+                return str(code), str(message)
+    except (ValueError, AttributeError):
+        pass
+    text = body.decode("utf-8", "replace").strip()
+    return f"http_{status}", (text[:400] or f"the backend answered {status} with an empty body")
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "ollama-dflash-router"
+
+    # populated by main()
+    cfg: argparse.Namespace
+    ollama: Upstream
+    models: ModelSet
+    gate: RequestGate
+
+    # ---------------------------------------------------------------- plumbing
+
+    def log_message(self, fmt, *args):  # quieter default logging
+        if self.cfg.verbose:
+            log(f"{self.address_string()} {fmt % args}")
+
+    def _read_body(self) -> bytes:
+        n = int(self.headers.get("Content-Length") or 0)
+        return self.rfile.read(n) if n else b""
+
+    def _send_json(self, obj, status: int = 200, headers: dict | None = None) -> None:
+        payload = json.dumps(obj).encode()
+        self.send_response(status)
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def _send_error_json(self, message: str, status: int = 500,
+                         code: str = "backend_failed") -> None:
+        """Report an error, keeping the code when the caller knows a better one.
+
+        `backend_failed` is right for the router's OWN failures -- a launcher that would not
+        start, a socket that would not open. It is wrong for an error the backend itself
+        reported: a client cannot tell "I could not start the model" from "your prompt is 900k
+        tokens and the window is 196k", and only the second is something it can act on.
+        """
+        log(f"error {status} ({code}): {message}")
+        if getattr(self, "_stream_open", False):
+            self._infra_error(code, message)
+            return
+        self._send_json({"error": {"code": code, "message": message}}, status)
+
+    def handle_one_request(self) -> None:
+        """Reset per-request state, then dispatch.
+
+        This exists because the stream flags below are per REQUEST and `self` is
+        per CONNECTION. protocol_version is HTTP/1.1, so one handler serves
+        several requests in turn on a keep-alive socket, and flags left standing
+        from the previous one made _start_stream and _end_stream believe the
+        work was already done: the second request on a connection sent no
+        headers and no terminator, and its answer went nowhere.
+
+        MEASURED when that happened: the backend completed the turn in three
+        seconds (task 85), the gateway logged the 200 and then never saw another
+        byte, and the client gave up seven minutes later. Nothing in the logs
+        said "error", because from every component's point of view it had done
+        its job.
+        """
+        self._stream_open = False
+        self._stream_closed = False
+        if hasattr(self, "_relay_lock"):
+            del self._relay_lock
+        super().handle_one_request()
+
+    def _start_stream(self, content_type: str) -> None:
+        """Open a chunked response, at most once.
+
+        Idempotent on purpose. A keep-alive may already have opened the response
+        while the request waited for a model to load or a slot to free, and the
+        relay that follows does not know whether that happened -- it simply
+        starts streaming. Without this guard the second call writes a fresh
+        status line and headers INTO THE BODY of the first, which no client
+        recovers from, and the corruption appears only on the slow path where a
+        wait actually occurred.
+        """
+        if getattr(self, "_stream_open", False):
+            return
+        self._stream_open = True
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+
+    def _chunk(self, data: bytes) -> None:
+        if data:
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
+            self.wfile.flush()
+
+    def _end_stream(self) -> None:
+        """Close the chunked response, at most once.
+
+        The same reasoning as _start_stream: a terminator written twice leaves a
+        stray zero-length chunk that a client reads as the start of another
+        message.
+        """
+        if getattr(self, "_stream_closed", False):
+            return
+        self._stream_closed = True
+        self.wfile.write(b"0\r\n\r\n")
+        self.wfile.flush()
+
+    # ----------------------------------------------------------------- routing
+
+    def _model_of(self, body: bytes):
+        if not body:
+            return None, None
+        try:
+            obj = json.loads(body)
+        except ValueError:
+            return None, None
+        if not isinstance(obj, dict):
+            return None, None
+        return obj, obj.get("model") or obj.get("name")
+
+    def _model_for(self, name) -> ModelRecord | None:
+        """The model a request names, by canonical name or by any alias."""
+        return self.models.get(name)
+
+    @contextlib.contextmanager
+    def _relay_lifecycle(self, rec=None):
+        """Cancel this request's sockets even when the upstream emits no chunks."""
+        if getattr(self, "connection", None) is None:
+            yield
+            return
+        self._relay_done = threading.Event()
+        self._relay_cancelled = threading.Event()
+        self._relay_lock = threading.Lock()
+        self._relay_connections = []
+        self._relay_rec = rec
+
+        def watch():
+            while not self._relay_done.wait(0.05):
+                if not self._client_connected():
+                    self._cancel_relay()
+                    return
+
+        watcher = threading.Thread(target=watch, daemon=True, name="router-client-watch")
+        watcher.start()
+        try:
+            if not self._client_connected():
+                raise ClientDisconnected()
+            yield
+        except (OSError, http.client.HTTPException):
+            if not self._relay_cancelled.is_set():
+                raise
+        finally:
+            if not self._client_connected():
+                self._cancel_relay()
+            self._relay_done.set()
+            watcher.join()
+            for _, conn, _ in self._relay_connections:
+                response = getattr(conn, "_relay_response", None)
+                if response is not None:
+                    response.close()
+                sock = getattr(conn, "_relay_socket", None)
+                if sock is not None:
+                    sock.close()
+                conn.close()
+            if self._relay_cancelled.is_set():
+                for upstream, _, key in self._relay_connections:
+                    if rec is not None and key in rec.supervisor.cancel_pending:
+                        self._confirm_relay_cancel(rec.supervisor, upstream, key)
+
+    def _cancel_relay(self):
+        with self._relay_lock:
+            if self._relay_cancelled.is_set():
+                return
+            self._relay_cancelled.set()
+            for _, conn, key in self._relay_connections:
+                rec = self._relay_rec
+                if rec is not None and getattr(conn, "_relay_tracked", False):
+                    with rec.supervisor.use_changed:
+                        pending = rec.supervisor.cancel_pending
+                        pending.add(key if len(pending) < 1024 else "unknown-overflow")
+                        rec.supervisor.use_changed.notify_all()
+                sock = getattr(conn, "_relay_socket", None)
+                if sock is not None:
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                conn.close()
+
+    @staticmethod
+    def _confirm_relay_cancel(supervisor, upstream, key):
+        # Each poll is bounded; failure preserves protection instead of inventing DONE.
+        deadline = time.monotonic() + 5.0
+        last = "request termination was not acknowledged"
+        while time.monotonic() < deadline:
+            try:
+                conn, resp = upstream.request("GET", "/internal/request-lifecycle?id=" + key, timeout=0.5)
+                try:
+                    data = json.loads(resp.read())
+                    if resp.status == 200 and data.get("id") == key and data.get("terminal") is True:
+                        with supervisor.use_changed:
+                            supervisor.cancel_pending.discard(key)
+                            supervisor.use_changed.notify_all()
+                        return
+                    last = f"lifecycle endpoint HTTP {resp.status}; terminal={data.get('terminal')}"
+                    if resp.status != 200:
+                        break
+                finally:
+                    conn.close()
+            except (OSError, ValueError, http.client.HTTPException) as exc:
+                last = f"{type(exc).__name__}: {exc}"
+                break
+            threading.Event().wait(0.05)
+        log(f"router {supervisor.name}: cancelled request {key} retains restart protection because {last}")
+
+    def _relay_request(self, upstream, method, path, body=None, headers=None, timeout=None, connection=None):
+        if not hasattr(self, "_relay_lock"):
+            if connection is not None:
+                connection.request(method, path, body, headers)
+                return connection, connection.getresponse()
+            return upstream.request(method, path, body, headers, timeout)
+        key = uuid.uuid4().hex
+        headers = dict(headers or {})
+        # Never trust a client-supplied internal identity.
+        headers = {k: v for k, v in headers.items() if k.lower() != "x-strata-request-id"}
+        supported_path = path.split("?", 1)[0] in ("/v1/chat/completions", "/v1/messages", "/v1/responses")
+        tracked = supported_path and os.path.basename(getattr(self._relay_rec, "launcher", "")) == "strata-server"
+        if tracked:
+            headers["X-Strata-Request-ID"] = key
+        conn = connection or upstream.connect(timeout)
+        if conn.sock is None:
+            conn.connect()
+        conn._relay_socket = conn.sock  # HTTP/1.0 getresponse() can detach conn.sock.
+        conn._relay_tracked = tracked
+        with self._relay_lock:
+            if self._relay_cancelled.is_set() or not self._client_connected():
+                conn.close()
+                raise ClientDisconnected()
+            self._relay_connections.append((upstream, conn, key))
+        conn.request(method, path, body, headers)
+        resp = conn.getresponse()
+        conn._relay_response = resp
+        conn._relay_registered = resp.getheader("X-Strata-Request-ID") == key
+        if tracked and not conn._relay_registered:
+            # A deployed server lacking the protocol retains ordinary HTTP semantics.
+            conn._relay_tracked = False
+            with self._relay_rec.supervisor.use_changed:
+                self._relay_rec.supervisor.cancel_pending.discard(key)
+        return conn, resp
+
+    def _proxy(self, body: bytes = b"") -> None:
+        """Forward once, with cancellation independent of upstream output."""
+        with self._relay_lifecycle():
+            self._proxy_relay(body)
+
+    def _proxy_relay(self, body: bytes = b"") -> None:
+        headers = {k: v for k, v in self.headers.items()
+                   if k.lower() not in HOP_BY_HOP and k.lower() != "content-length"}
+        headers["Host"] = self.ollama.addr
+        if body:
+            headers["Content-Length"] = str(len(body))
+        try:
+            conn, resp = self._relay_request(self.ollama, self.command, self.path, body or None,
+                                             headers, timeout=None)
+        except OSError as exc:
+            self._send_error_json(
+                f"cannot reach upstream ollama at {self.ollama.addr}: {exc}", 502)
+            return
+        try:
+            length = resp.getheader("Content-Length")
+            passthru = [(k, v) for k, v in resp.getheaders()
+                        if k.lower() not in HOP_BY_HOP and k.lower() != "content-length"]
+            if length is not None:
+                payload = resp.read()
+                self.send_response(resp.status)
+                for k, v in passthru:
+                    self.send_header(k, v)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            else:
+                self.send_response(resp.status)
+                for k, v in passthru:
+                    self.send_header(k, v)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                while True:
+                    # read1, not read: http.client's read(n) waits until it has
+                    # all n bytes, so an 8 KiB buffer holds every SSE event back
+                    # until 8 KiB of them exist. MEASURED through this relay the
+                    # first content delta reached the client at 2.486 s against
+                    # 0.084 s straight from the engine, and the whole answer then
+                    # arrived in one burst -- streaming that does not stream.
+                    buf = resp.read1(8192)
+                    if not buf:
+                        break
+                    self._chunk(buf)
+                self._end_stream()
+        except (BrokenPipeError, ConnectionResetError):
+            self._cancel_relay()
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------- model descriptors
+
+    def _tag_entry(self, rec: ModelRecord) -> dict:
+        return {
+            "name": f"{rec.canonical}:latest",
+            "model": f"{rec.canonical}:latest",
+            "modified_at": rec.modified_at,
+            "size": rec.weights_size(),
+            "digest": rec.digest,
+            "details": {
+                "parent_model": "",
+                "format": "gguf",
+                "family": rec.family,
+                "families": [rec.family],
+                "parameter_size": rec.param_size,
+                "quantization_level": rec.quant,
+            },
+        }
+
+    def _show_entry(self, rec: ModelRecord) -> dict:
+        info = {"general.quantization_version": 2}
+        if rec.architecture:
+            info["general.architecture"] = rec.architecture
+        return {
+            "license": "",
+            "modelfile": (
+                f"# Not a real Modelfile. {rec.canonical} is served by "
+                f"llama-server at {rec.backend.addr}, started by "
+                f"{rec.launcher}. Ollama cannot express it.\n"),
+            "parameters": "",
+            "template": "",
+            "details": self._tag_entry(rec)["details"],
+            "model_info": info,
+            "capabilities": ["completion", "tools", "thinking", "insert"],
+            "modified_at": rec.modified_at,
+        }
+
+    # ---------------------------------------------------- OpenAI SSE -> ollama
+
+    def _sse_events(self, resp):
+        """Yield decoded JSON objects from a llama-server SSE stream."""
+        for raw in resp:
+            line = raw.strip()
+            if not line or not line.startswith(b"data:"):
+                continue
+            data = line[5:].strip()
+            if data == b"[DONE]":
+                return
+            try:
+                yield json.loads(data)
+            except ValueError:
+                log(f"unparsable SSE payload: {data[:200]!r}")
+
+    def _ready_or_message(self, rec: ModelRecord, waiting=None):
+        """Return None when the backend can serve, else (code, detail).
+
+        A CODE, not a sentence. What came back from here used to be prose that
+        the caller handed straight to the client as the assistant's own reply,
+        so "the model is still loading" arrived indistinguishable from something
+        the model had said.
+
+        A caller that can be kept alive is WAITED FOR rather than turned away.
+        Without `waiting` this answers at once with a progress line, because
+        blocking a silent client for the minutes it takes to map 175 GiB just
+        kills its spinner with no explanation. With `waiting` the response is
+        already open and a keep-alive goes down it every few seconds, so there
+        is no timeout to race and the honest thing is to wait for the model.
+
+        That covers BOTH reasons this path says no, and the second one was
+        missed when the keep-alive was first wired in -- it went only around the
+        request gate. So a user whose model was not the resident one still got
+        "there is memory for only one model at a time on this host. Send the
+        message again then", which is the same failure the drip exists to
+        remove: a refusal dressed as the model's own words, for a wait that
+        would have been shorter than the sentence took to read.
+
+        Still deliberately outside the request GATE: this path never generates a
+        token, so holding a slot here would tell other requests the machine is
+        busy when it is only loading.
+        """
+        if rec.supervisor.probe() == "healthy":
+            # Idempotent and a bool read after the first call, so this costs
+            # nothing on the hot path. It is here because there are THREE places
+            # that admit traffic and wiring only the one inside the wait loop
+            # left the other two cold -- a fix applied to one branch and not its
+            # siblings, which a test caught.
+            rec.supervisor.warm_up()
+            return None
+
+        if waiting is None:
+            try:
+                rec.supervisor.begin(self.cfg.ready_wait)
+            except Occupied as occupied:
+                return ("model_not_resident", str(occupied))
+            except BackendFailed as exc:
+                return ("backend_failed", str(exc), 503)
+            except (OSError, RuntimeError) as exc:
+                return ("backend_failed", str(exc))
+            if rec.supervisor.probe() == "healthy":
+                rec.supervisor.warm_up()
+                return None
+            return ("model_loading", rec.supervisor.progress())
+
+        # Wait, dripping, for whichever of the two it is: the other model still
+        # generating, or this one still loading.
+        tick = 5.0
+        deadline = time.monotonic() + rec.supervisor.load_budget
+        next_heartbeat = min(time.monotonic() + tick, deadline)
+        heartbeat_wait = threading.Event()
+        last_note = ""
+        # Bound before the loop, not only inside it: both branches that set it
+        # sit after a call that can raise, so an iteration which neither loads
+        # nor waits would reach waiting(phase) with the name unbound and turn a
+        # wait into an UnboundLocalError.
+        phase: dict | None = None
+        # Restarts this request has caused. One is allowed (RESTART_PER_REQUEST); a backend that
+        # fails again after it is refused rather than loaded a third time while the client watches
+        # phase=loading.
+        restarts = 0
+        while time.monotonic() < deadline:
+            try:
+                restarts += rec.supervisor.begin(max(0.0, next_heartbeat - time.monotonic()),
+                                                 allow_restart=restarts < RESTART_PER_REQUEST)
+            except Occupied as occupied:
+                # The other model is in use. It cannot be evicted mid-generation,
+                # so wait for it rather than refuse.
+                # Occupied covers two cases now and they read differently to
+                # whoever is waiting: the other model is generating and will
+                # finish, or it is inside its residency floor and will not
+                # move until the floor expires however idle it is. Saying
+                # "fall idle" for the second was simply wrong.
+                held = occupied.args[1] if len(occupied.args) > 1 else None
+                note = (f"waiting {held:.0f}s for {occupied.args[0]}'s residency floor"
+                        if isinstance(held, (int, float))
+                        else f"waiting for {occupied.args[0]} to fall idle")
+                # The phase a WAITING client is in, as opposed to a loading one.
+                # model_not_resident and model_busy are the same two conditions
+                # the non-streaming path reports as codes, so a client can use
+                # one vocabulary for both shapes of the wait.
+                phase = {"phase": "waiting",
+                         "code": ("model_not_resident" if isinstance(held, (int, float))
+                                  else "model_busy"),
+                         "detail": note}
+            except BackendFailed as exc:
+                return ("backend_failed", str(exc), 503)
+            except (OSError, RuntimeError) as exc:
+                return ("backend_failed", str(exc))
+            else:
+                if rec.supervisor.probe() == "healthy":
+                    # Ready, but not yet hammered: take the card up to speed in
+                    # steps before the first real request, which is typically a
+                    # long prefill that would otherwise arrive as one jump from
+                    # idle. Inside the wait loop on purpose -- the client is
+                    # still receiving keep-alives, so these seconds are visible
+                    # rather than silent, and warm_up() is a no-op after the
+                    # first call.
+                    rec.supervisor.warm_up()
+                    return None
+                note = f"loading {rec.canonical}: {rec.supervisor.progress()}"
+                phase = {"phase": "loading", "model": rec.canonical,
+                         "detail": rec.supervisor.progress()}
+            if note != last_note:
+                log(f"  {note}")
+                last_note = note
+            # Occupied can be raised immediately. Pace both retries and writes
+            # to the heartbeat deadline, counting time already spent in begin().
+            # Recheck after a wakeup rather than assume the wait lasted fully.
+            while time.monotonic() < next_heartbeat:
+                heartbeat_wait.wait(next_heartbeat - time.monotonic())
+            if time.monotonic() >= deadline:
+                break
+            if not waiting(phase):
+                raise ClientDisconnected()
+            next_heartbeat = min(time.monotonic() + tick, deadline)
+        return ("not_ready",
+                f"{rec.supervisor.load_budget:.0f}s elapsed; "
+                f"{rec.supervisor.progress()}")
+
+    # Infrastructure conditions are CODES, never prose in an answer.
+    #
+    # Every one of these used to be returned as the assistant's own reply -- "is
+    # generating right now", "there is memory for only one model at a time",
+    # "not resident yet". An agent cannot tell that from something the model
+    # said: it reads the sentence as content, acts on it, and the transcript
+    # ends up containing infrastructure apologies attributed to the model. That
+    # happened repeatedly here and is what these codes exist to stop.
+    #
+    # They are HTTP failures, so a client can retry on them, and they carry a
+    # machine-readable code rather than a paragraph. Retry-After is set where
+    # the wait has a knowable scale.
+    INFRA = {
+        "model_busy":        (503, "another request is generating on this host"),
+        "model_not_resident": (503, "another model holds the only memory on this host"),
+        "model_loading":     (503, "the model is still loading"),
+        "backend_failed":    (502, "the backend could not be started"),
+        "not_ready":         (503, "the model did not become ready in time"),
+        "invalid_thinking":  (400, "invalid reasoning controls"),
+        "unsupported_parameter": (400, "unsupported parameter"),
+    }
+
+    def _infra_error(self, code: str, detail: str = "", status: int | None = None, *,
+                     waiting=None, model: str = "", retry_after: int | None = None) -> None:
+        """Report an infrastructure condition as a code, in the right shape.
+
+        Three shapes, because the route decides what the client can parse:
+        an OpenAI error object, an ollama error object, or -- when a keep-alive
+        has already opened a chunked response while the request waited -- an
+        error delivered inside that stream, since the status line is long gone.
+        """
+        default_status, text = self.INFRA.get(code, (503, "unavailable"))
+        # A caller may set the status: backend_failed is 502 when a launcher would not start, and
+        # 503 when a running engine reported itself unavailable and the restart limit stopped a reload.
+        status = status or default_status
+        if detail:
+            text = f"{text}: {detail}"
+        log(f"  {code}: {text}")
+
+        if getattr(self, "_stream_open", False):
+            if waiting is None:
+                waiting = (_SseKeepAlive(self) if self.path.startswith("/v1/")
+                           else _NdjsonKeepAlive(self, model or "unknown",
+                                                 generate=self.path.split("?", 1)[0] == "/api/generate"))
+            waiting.finish_with_error(code, text, model or "unknown")
+            return
+
+        # Which shape, decided by the PATH rather than by a flag someone has to
+        # remember to set. The first attempt used an attribute that nothing ever
+        # assigned, so every OpenAI client would have received the native shape
+        # and found no error field where it looked.
+        if self.path.startswith("/v1/"):
+            body = {"error": {"message": text, "type": "unavailable",
+                              "code": code}}
+        else:
+            # ollama's clients read a bare string here.
+            body = {"error": text, "code": code}
+        headers = {"Retry-After": str(retry_after)} if retry_after else None
+        self._send_json(body, status, headers)
+
+    def _backend_chat(self, rec: ModelRecord, payload: dict, timeout=None):
+        rec.supervisor.ensure()
+        # Here rather than at each caller: every native request funnels through
+        # this one place, so the thinking setting cannot be forgotten on a path
+        # somebody adds later.
+        body = apply_thinking(json.dumps(payload).encode(), rec, self.path)
+        return self._relay_request(rec.backend,
+            "POST", "/v1/chat/completions", body,
+            {"Content-Type": "application/json"}, timeout)
+
+    @staticmethod
+    def _ollama_options_to_openai(opts: dict | None, out: dict) -> None:
+        if not isinstance(opts, dict):
+            return
+        mapping = {
+            "temperature": "temperature", "top_p": "top_p", "seed": "seed",
+            "num_predict": "max_tokens", "stop": "stop",
+            "presence_penalty": "presence_penalty",
+            "frequency_penalty": "frequency_penalty",
+        }
+        for src, dst in mapping.items():
+            if src in opts and opts[src] is not None:
+                out[dst] = opts[src]
+
+    def _handle_api_chat(self, rec: ModelRecord, req: dict) -> None:
+        stream = req.get("stream", True)
+        echo = req.get("model", rec.canonical)
+        apply_thinking(json.dumps(req).encode(), rec, self.path)
+
+        waiting = _NdjsonKeepAlive(self, echo) if stream else None
+        notice = self._ready_or_message(rec, waiting)
+        if notice is not None:
+            if waiting is not None and waiting.started:
+                code, detail, *_ = notice
+                waiting.finish_with_error(code, detail, echo)
+                return
+            code, detail, *status = notice
+            self._infra_error(code, detail, *status, waiting=waiting, model=echo,
+                              retry_after=30)
+            return
+
+        payload = {
+            "model": rec.canonical,
+            "messages": req.get("messages") or [],
+            "stream": bool(stream),
+        }
+        if req.get("tools"):
+            payload["tools"] = req["tools"]
+        if isinstance(req.get("format"), dict):
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "response", "schema": req["format"]},
+            }
+        elif req.get("format") == "json":
+            payload["response_format"] = {"type": "json_object"}
+        # `think` is how a client speaking ollama's protocol asks for reasoning,
+        # and this payload is REBUILT from named fields rather than forwarded --
+        # so without carrying it here the request never contains it and
+        # apply_thinking, which reads it downstream, sees nothing. The first
+        # attempt at this fix read the field in the right place and was dead for
+        # its entire audience, because no ollama client goes through /v1/.
+        for field in ("think", "reasoning_effort", "reasoning_budget_tokens",
+                      "thinking_budget_tokens", "chat_template_kwargs"):
+            if field in req:
+                payload[field] = req[field]
+        self._ollama_options_to_openai(req.get("options"), payload)
+
+        # The gate opens here and stays held to the end of the streaming loop:
+        # a response is not finished when its first byte leaves.
+        try:
+            with self.gate.hold(rec.canonical, on_wait=waiting):
+                self._chat_via_backend(rec, payload, stream, echo, waiting)
+        except Busy as busy:
+            self._infra_error("model_busy", str(busy), waiting=waiting,
+                              model=echo, retry_after=20)
+
+    def _chat_via_backend(self, rec: ModelRecord, payload: dict,
+                          stream: bool, echo: str, waiting=None) -> None:
+        """Drive one chat completion. Called with the request gate held."""
+        try:
+            conn, resp = self._backend_chat(rec, payload)
+        except Occupied as occupied:
+            # Readiness passed, so this model was healthy a moment ago and has
+            # died since -- ensure() then found the slot taken. Rare, and a
+            # notice rather than a 502 because nothing is actually broken.
+            self._infra_error("model_not_resident", str(occupied),
+                              waiting=waiting, model=echo, retry_after=60)
+            return
+        except (OSError, RuntimeError) as exc:
+            self._send_error_json(str(exc), 502)
+            return
+
+        try:
+            if resp.status >= 400:
+                code, message = backend_error(resp.status, resp.read())
+                self._send_error_json(message, resp.status, code=code)
+                return
+            if not stream:
+                obj = json.loads(resp.read())
+                choice = (obj.get("choices") or [{}])[0]
+                msg = choice.get("message") or {}
+                usage = obj.get("usage") or {}
+                self._send_json({
+                    "model": echo,
+                    "created_at": rfc3339now(),
+                    "message": self._openai_msg_to_ollama(msg),
+                    "done": True,
+                    "done_reason": choice.get("finish_reason") or "stop",
+                    "prompt_eval_count": usage.get("prompt_tokens", 0),
+                    "eval_count": usage.get("completion_tokens", 0),
+                })
+                return
+
+            self._start_stream("application/x-ndjson")
+            finish = "stop"
+            usage = {}
+            for ev in self._sse_events(resp):
+                if ev.get("usage"):
+                    usage = ev["usage"]
+                for choice in ev.get("choices") or []:
+                    if choice.get("finish_reason"):
+                        finish = choice["finish_reason"]
+                    delta = choice.get("delta") or {}
+                    msg = self._openai_delta_to_ollama(delta)
+                    if msg is None:
+                        continue
+                    self._chunk((json.dumps({
+                        "model": echo,
+                        "created_at": rfc3339now(),
+                        "message": msg,
+                        "done": False,
+                    }) + "\n").encode())
+            self._chunk((json.dumps({
+                "model": echo,
+                "created_at": rfc3339now(),
+                "message": {"role": "assistant", "content": ""},
+                "done": True,
+                "done_reason": finish,
+                "prompt_eval_count": usage.get("prompt_tokens", 0),
+                "eval_count": usage.get("completion_tokens", 0),
+            }) + "\n").encode())
+            self._end_stream()
+        except (BrokenPipeError, ConnectionResetError):
+            self._cancel_relay()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _openai_msg_to_ollama(msg: dict) -> dict:
+        out = {"role": "assistant", "content": msg.get("content") or ""}
+        # DeepSeek-V4-Flash is a reasoning model; llama-server surfaces the chain
+        # of thought separately and ollama calls that field "thinking".
+        if msg.get("reasoning_content"):
+            out["thinking"] = msg["reasoning_content"]
+        if msg.get("tool_calls"):
+            out["tool_calls"] = [
+                {"function": {
+                    "name": (tc.get("function") or {}).get("name", ""),
+                    "arguments": Handler._maybe_json(
+                        (tc.get("function") or {}).get("arguments")),
+                }}
+                for tc in msg["tool_calls"]
+            ]
+        return out
+
+    @staticmethod
+    def _openai_delta_to_ollama(delta: dict):
+        if not delta:
+            return None
+        if not any(k in delta for k in
+                   ("content", "reasoning_content", "tool_calls")):
+            return None
+        return Handler._openai_msg_to_ollama(delta)
+
+    @staticmethod
+    def _maybe_json(arguments):
+        if isinstance(arguments, str):
+            try:
+                return json.loads(arguments)
+            except ValueError:
+                return {"_raw": arguments}
+        return arguments or {}
+
+
+
+    def _handle_api_generate(self, rec: ModelRecord, req: dict) -> None:
+        echo = req.get("model", rec.canonical)
+        apply_thinking(json.dumps(req).encode(), rec, self.path)
+        # `ollama run` sends an empty prompt to warm a model up. Honour that
+        # without going through the chat template -- and without the request
+        # gate, because a warm-up generates nothing and ensure() can block for
+        # the whole load budget, which no other model should have to wait on.
+        if not req.get("prompt"):
+            try:
+                rec.supervisor.ensure()
+            except Occupied as occupied:
+                self._infra_error("model_not_resident", str(occupied),
+                                  model=echo, retry_after=60)
+                return
+            except (OSError, RuntimeError) as exc:
+                self._send_error_json(str(exc), 502)
+                return
+            done = {
+                "model": echo,
+                "created_at": rfc3339now(),
+                "response": "",
+                "done": True,
+                "done_reason": "load",
+            }
+            if req.get("stream", True):
+                self._start_stream("application/x-ndjson")
+                self._chunk((json.dumps(done) + "\n").encode())
+                self._end_stream()
+            else:
+                self._send_json(done)
+            return
+
+        messages = []
+        if req.get("system"):
+            messages.append({"role": "system", "content": req["system"]})
+        messages.append({"role": "user", "content": req["prompt"]})
+
+        stream = req.get("stream", True)
+
+        waiting = _NdjsonKeepAlive(self, echo, generate=True) if stream else None
+        notice = self._ready_or_message(rec, waiting)
+        if notice is not None:
+            if waiting is not None and waiting.started:
+                code, detail, *_ = notice
+                waiting.finish_with_error(code, detail, echo)
+                return
+            code, detail, *status = notice
+            self._infra_error(code, detail, *status, waiting=waiting, model=echo,
+                              retry_after=30)
+            return
+
+        payload = {"model": rec.canonical, "messages": messages,
+                   "stream": bool(stream)}
+        # `think` is how a client speaking ollama's protocol asks for reasoning,
+        # and this payload is REBUILT from named fields rather than forwarded --
+        # so without carrying it here the request never contains it and
+        # apply_thinking, which reads it downstream, sees nothing. The first
+        # attempt at this fix read the field in the right place and was dead for
+        # its entire audience, because no ollama client goes through /v1/.
+        for field in ("think", "reasoning_effort", "reasoning_budget_tokens",
+                      "thinking_budget_tokens", "chat_template_kwargs"):
+            if field in req:
+                payload[field] = req[field]
+        self._ollama_options_to_openai(req.get("options"), payload)
+
+        try:
+            with self.gate.hold(rec.canonical, on_wait=waiting):
+                self._generate_via_backend(rec, payload, stream, echo, waiting)
+        except Busy as busy:
+            self._infra_error("model_busy", str(busy), waiting=waiting,
+                              model=echo, retry_after=20)
+
+
+    def _generate_via_backend(self, rec: ModelRecord, payload: dict,
+                              stream: bool, echo: str, waiting=None) -> None:
+        """Drive one completion. Called with the request gate held."""
+        try:
+            conn, resp = self._backend_chat(rec, payload)
+        except Occupied as occupied:
+            self._infra_error("model_not_resident", str(occupied),
+                              waiting=waiting, model=echo, retry_after=60)
+            return
+        except (OSError, RuntimeError) as exc:
+            self._send_error_json(str(exc), 502)
+            return
+        try:
+            if resp.status >= 400:
+                code, message = backend_error(resp.status, resp.read())
+                self._send_error_json(message, resp.status, code=code)
+                return
+            if not stream:
+                obj = json.loads(resp.read())
+                choice = (obj.get("choices") or [{}])[0]
+                usage = obj.get("usage") or {}
+                self._send_json({
+                    "model": echo,
+                    "created_at": rfc3339now(),
+                    "response": (choice.get("message") or {}).get("content") or "",
+                    "done": True,
+                    "done_reason": choice.get("finish_reason") or "stop",
+                    "prompt_eval_count": usage.get("prompt_tokens", 0),
+                    "eval_count": usage.get("completion_tokens", 0),
+                })
+                return
+            self._start_stream("application/x-ndjson")
+            finish, usage = "stop", {}
+            for ev in self._sse_events(resp):
+                if ev.get("usage"):
+                    usage = ev["usage"]
+                for choice in ev.get("choices") or []:
+                    if choice.get("finish_reason"):
+                        finish = choice["finish_reason"]
+                    piece = (choice.get("delta") or {}).get("content")
+                    if piece:
+                        self._chunk((json.dumps({
+                            "model": echo,
+                            "created_at": rfc3339now(),
+                            "response": piece,
+                            "done": False,
+                        }) + "\n").encode())
+            self._chunk((json.dumps({
+                "model": echo,
+                "created_at": rfc3339now(),
+                "response": "",
+                "done": True,
+                "done_reason": finish,
+                "prompt_eval_count": usage.get("prompt_tokens", 0),
+                "eval_count": usage.get("completion_tokens", 0),
+            }) + "\n").encode())
+            self._end_stream()
+        except (BrokenPipeError, ConnectionResetError):
+            self._cancel_relay()
+        finally:
+            conn.close()
+
+    def _handle_openai_passthrough(self, rec: ModelRecord, body: bytes) -> None:
+        """/v1/* for one of our models: llama-server speaks this dialect."""
+        body = apply_thinking(body, rec, self.path)
+        # Built before the readiness check, not after: loading and residency are
+        # the two slowest waits here, and they were the ones still answering with
+        # a refusal instead of waiting.
+        waiting = _SseKeepAlive(self) if _wants_stream(body) else None
+        notice = self._ready_or_message(rec, waiting)
+        if notice is not None:
+            if waiting is not None and waiting.started:
+                code, detail, *_ = notice
+                waiting.finish_with_error(code, detail, rec.canonical)
+                return
+            code, detail, *status = notice
+            self._infra_error(code, detail, *status, waiting=waiting, model=rec.canonical,
+                              retry_after=30)
+            return
+
+        # A streaming caller can be kept alive while it queues. Open the
+        # response before taking the gate and drip an SSE comment into it every
+        # few seconds: the connection stays warm for as long as the queue needs,
+        # instead of the client timing out on a silence it cannot interpret.
+        #
+        # An SSE comment and not an empty chunk: ':' lines are defined by the
+        # spec to be ignored by any conforming parser, so nothing downstream has
+        # to understand them and no fake token reaches the model's output.
+        try:
+            with self.gate.hold(rec.canonical, on_wait=waiting):
+                self._passthrough_via_backend(
+                    rec, body, headers_sent=bool(getattr(self, "_stream_open", False)))
+        except Busy as busy:
+            self._infra_error("model_busy", str(busy), waiting=waiting,
+                              model=rec.canonical, retry_after=20)
+
+    def _passthrough_via_backend(self, rec: ModelRecord, body: bytes,
+                                 headers_sent: bool = False, connection=None) -> None:
+        """Relay one /v1 request verbatim. Called with the gate held.
+
+        `headers_sent` means a keep-alive already opened the response while this
+        request queued, so the backend's own status and headers must not be sent
+        again -- only its body is appended to the stream already in flight.
+        """
+        body = apply_thinking(body, rec, self.path)
+        body = apply_cache_breakpoints(body, rec, self.path)
+        headers = {"Content-Type": "application/json",
+                   "Content-Length": str(len(body))}
+        try:
+            conn, resp = self._relay_request(rec.backend, self.command, self.path, body,
+                                             headers, timeout=None, connection=connection)
+        except OSError as exc:
+            if connection is not None:
+                connection.close()
+            self._send_error_json(f"cannot reach llama-server: {exc}", 502)
+            return
+        try:
+            if headers_sent and resp.status >= 400:
+                # The backend answered, and what it said is the useful part. Wrapping it in
+                # "backend_failed: llama-server returned 400: b'...'" replaced a code the client
+                # can act on with one that means the model would not start, and turned the message
+                # into a truncated Python repr. MEASURED on 2026-10-06 08:07Z: a compaction request
+                # over the window produced exactly that, and the client reported it as a network
+                # fault because there was nothing else to make of it.
+                code, message = backend_error(resp.status, resp.read())
+                self._infra_error(code, message, model=rec.canonical)
+                return
+            length = resp.getheader("Content-Length")
+            passthru = [(k, v) for k, v in resp.getheaders()
+                        if k.lower() not in HOP_BY_HOP and k.lower() != "content-length"]
+            if headers_sent:
+                # Already streaming: a keep-alive opened this response while the
+                # request queued, so the backend's status and headers are moot.
+                # Append its bytes and close the chunked response.
+                while True:
+                    buf = resp.read1(8192)   # see the note above
+                    if not buf:
+                        break
+                    self._chunk(buf)
+                self._end_stream()
+            elif length is not None:
+                payload = resp.read()
+                self.send_response(resp.status)
+                for k, v in passthru:
+                    self.send_header(k, v)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            else:
+                self.send_response(resp.status)
+                for k, v in passthru:
+                    self.send_header(k, v)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                while True:
+                    buf = resp.read1(8192)   # see the note above
+                    if not buf:
+                        break
+                    self._chunk(buf)
+                self._end_stream()
+        except (BrokenPipeError, ConnectionResetError):
+            self._cancel_relay()
+        finally:
+            conn.close()
+
+    def _handle_native_embeddings(self, rec, req, path):
+        legacy = path == "/api/embeddings"
+        key = "prompt" if legacy else "input"
+        value = req.get(key)
+        if not (isinstance(value, str) or (not legacy and isinstance(value, list)
+                and all(isinstance(x, str) for x in value))):
+            self._send_json({"error": f"{key} must contain text",
+                             "code": "invalid_input"}, 400)
+            return
+        for field in ("truncate", "options", "keep_alive"):
+            if field in req:
+                self._infra_error("unsupported_parameter", field, model=rec.canonical)
+                return
+        notice = self._ready_or_message(rec)
+        if notice is not None:
+            self._infra_error(*notice, model=rec.canonical)
+            return
+        payload = {"model": rec.canonical, "input": value, "encoding_format": "float"}
+        if "dimensions" in req:
+            payload["dimensions"] = req["dimensions"]
+        conn = None
+        try:
+            conn, resp = self._relay_request(rec.backend, "POST", "/v1/embeddings",
+                json.dumps(payload).encode(), {"Content-Type": "application/json"}, None)
+            if resp.status >= 400:
+                self._send_error_json(f"embedding backend returned {resp.status}", resp.status)
+                return
+            answer = json.loads(resp.read())
+            expected = len(value) if isinstance(value, list) else 1
+            if not isinstance(answer, dict) or not isinstance(answer.get("data"), list):
+                raise ValueError("invalid embedding response")
+            usage = answer.get("usage")
+            if usage is None:
+                usage = {}
+            if not isinstance(usage, dict):
+                raise ValueError("invalid embedding usage")
+            data = answer["data"]
+            if any(not isinstance(row, dict) or type(row.get("index")) is not int for row in data):
+                raise ValueError("invalid embedding index")
+            data = sorted(data, key=lambda row: row["index"])
+            if [row["index"] for row in data] != list(range(expected)):
+                raise ValueError("embedding indices must match the input batch")
+            vectors = [row["embedding"] for row in data]
+            if any(not isinstance(vector, list) or not vector or any(
+                    type(component) not in (int, float)
+                    or (isinstance(component, float) and not math.isfinite(component))
+                    for component in vector) for vector in vectors):
+                raise ValueError("embedding vectors must contain finite numbers")
+            if legacy:
+                self._send_json({"embedding": vectors[0]})
+            else:
+                self._send_json({"model": req.get("model", rec.canonical),
+                                 "embeddings": vectors,
+                                 "prompt_eval_count": usage.get("prompt_tokens", 0)})
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+            self._infra_error("backend_failed", str(exc), model=rec.canonical)
+        finally:
+            if conn is not None:
+                conn.close()
+
+    # ------------------------------------------------------------ HTTP methods
+
+    def do_HEAD(self):
+        if self.path == "/":
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        else:
+            self._proxy()
+
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if path == "/":
+            payload = b"Ollama is running"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        if path == "/api/tags":
+            try:
+                upstream = self.ollama.json("GET", "/api/tags") or {}
+            except (OSError, RuntimeError) as exc:
+                log(f"upstream /api/tags failed ({exc}); serving our models only")
+                upstream = {"models": []}
+            models = list(upstream.get("models") or [])
+            models.extend(self._tag_entry(rec) for rec in self.models)
+            self._send_json({"models": models})
+            return
+        if path == "/v1/models":
+            try:
+                upstream = self.ollama.json("GET", "/v1/models") or {}
+            except (OSError, RuntimeError) as exc:
+                log(f"upstream /v1/models failed ({exc}); serving our models only")
+                upstream = {"object": "list", "data": []}
+            data = list(upstream.get("data") or [])
+            data.extend({
+                "id": f"{rec.canonical}:latest",
+                "object": "model",
+                "created": int(time.time()),
+                "owned_by": "library",
+            } for rec in self.models)
+            self._send_json({"object": "list", "data": data})
+            return
+        if path == "/api/ps":
+            try:
+                upstream = self.ollama.json("GET", "/api/ps") or {}
+            except (OSError, RuntimeError):
+                upstream = {"models": []}
+            models = list(upstream.get("models") or [])
+            # healthy() probes; it deliberately does NOT stamp last_used, so a
+            # client polling /api/ps cannot keep a model pinned in memory.
+            for rec in self.models:
+                if rec.supervisor.healthy():
+                    entry = self._tag_entry(rec)
+                    entry["size_vram"] = 0
+                    entry["expires_at"] = "0001-01-01T00:00:00Z"
+                    models.append(entry)
+            self._send_json({"models": models})
+            return
+        self._proxy()
+
+    def _client_connected(self):
+        import select
+        connection = getattr(self, "connection", None)
+        if connection is None:
+            return True  # offline handler harness
+        readable, _, _ = select.select([connection], [], [], 0)
+        if not readable:
+            return True
+        try:
+            return bool(connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT))
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+
+    @contextlib.contextmanager
+    def _admit(self, rec, body, path):
+        waiting = None
+        if _wants_stream(body):
+            waiting = (_SseKeepAlive(self) if path.startswith("/v1/") else
+                       _NdjsonKeepAlive(self, rec.canonical, path == "/api/generate"))
+        with rec.supervisor.use(on_wait=waiting, connected=self._client_connected):
+            with self._relay_lifecycle(rec):
+                yield
+
+    def _admin_restart(self, req, rec, start=True):
+        # A reverse tunnel may also arrive from loopback: require a secret too.
+        token = os.environ.get("DFLASH_ADMIN_TOKEN")
+        import hmac
+        if (not token or self.client_address[0] not in ("127.0.0.1", "::1")
+                or self.connection.getsockname()[0] not in ("127.0.0.1", "::1")
+                or not hmac.compare_digest(self.headers.get("Authorization", ""),
+                                           "Bearer " + token)):
+            self._send_json({"error": "router admin: local authenticated access required"}, 403)
+            return
+        if rec is None:
+            self._send_json({"error": "router admin: unknown model"}, 404)
+            return
+        operation = (rec.supervisor.restart() if start else rec.supervisor.restart_operation)
+        if operation is None:
+            self._send_json({"model": rec.canonical, "state": "idle", "error": None})
+            return
+        self._send_json({"model": rec.canonical,
+                         "state": operation.get("phase", "draining") if not operation["done"].is_set() else
+                                  ("failed" if operation["error"] else "ready"),
+                         "active": rec.supervisor.busy - int(rec.supervisor.draining),
+                         "queued": rec.supervisor.restart_waiters,
+                         "error": operation["error"]}, 202)
+
+    def do_POST(self):
+        try:
+            self._dispatch_post()
+        except ClientDisconnected:
+            self.close_connection = True
+        except InvalidThinking as exc:
+            self._infra_error("invalid_thinking", str(exc))
+        except BackendFailed as exc:
+            self._infra_error("backend_failed", str(exc), 503)
+
+    def _dispatch_post(self):
+        body = self._read_body()
+        path = self.path.split("?", 1)[0]
+        req, model = self._model_of(body)
+        rec = self._model_for(model)
+
+        if path in ("/admin/restart", "/admin/restart/status"):
+            self._admin_restart(req, rec, start=path == "/admin/restart")
+            return
+
+        if rec is None:
+            self._proxy(body)
+            return
+
+        # Refuse what CANNOT fit before anything waits. When the model is cold or the card is held,
+        # the first keep-alive opens the stream and a 200 goes out before the engine has seen the
+        # prompt; the client then waits in the queue for a refusal that was certain from the start
+        # and receives it as an event inside a stream. Measured 2026-10-06: a compaction request
+        # carrying ~900k tokens for a 196,608-token model sat queued before being refused in
+        # prepare. This turns that case into a plain 400 here.
+        #
+        # Only the certain case, and by a lower bound — never an estimate near the edge. A late
+        # refusal costs a minute; a false one tells a client to destroy context that would have
+        # fitted. Anything the floor does not prove too large goes to the engine, which counts.
+        if rec.guard_context is not None and isinstance(req, dict):
+            floor = prompt_token_floor(req)
+            if floor > rec.guard_context:
+                self._send_json({"error": {
+                    "code": "context_length_exceeded",
+                    "type": "invalid_request_error",
+                    "message": (f"the prompt is at least {floor:,} tokens by the router's lower-bound "
+                                f"estimate, against a window of {rec.guard_context:,} for "
+                                f"{rec.canonical}; refused before queueing. This is an estimate "
+                                f"that can only undercount, not the engine's tokenizer count."),
+                }}, 400)
+                return
+
+        if path == "/api/show":
+            self._send_json(self._show_entry(rec))
+            return
+        if path == "/api/chat":
+            with self._admit(rec, body, path):
+                self._handle_api_chat(rec, req)
+            return
+        if path == "/api/generate":
+            with self._admit(rec, body, path):
+                self._handle_api_generate(rec, req)
+            return
+        if path in ("/api/embed", "/api/embeddings"):
+            with self._admit(rec, body, path):
+                self._handle_native_embeddings(rec, req, path)
+            return
+        if path in ("/v1/chat/completions/control", "/v1/chat/completions/input_tokens"):
+            # Control reaches the existing backend during drain; never start or replay it.
+            req["model"] = rec.canonical
+            connection = rec.supervisor.control_connection(rec.backend)
+            with self._relay_lifecycle(rec):
+                self._passthrough_via_backend(rec, json.dumps(req).encode(), connection=connection)
+            return
+        if path == "/v1/embeddings":
+            req["model"] = rec.canonical
+            with self._admit(rec, body, path):
+                notice = self._ready_or_message(rec)
+                if notice is not None:
+                    self._infra_error(*notice, model=rec.canonical)
+                    return
+                self._passthrough_via_backend(rec, json.dumps(req).encode())
+            return
+        if path in ("/v1/chat/completions", "/v1/completions"):
+            # Rewrite the model field to the name llama-server was given, so an
+            # alias never reaches the backend. The response still echoes back
+            # whatever the client asked for.
+            req["model"] = rec.canonical
+            with self._admit(rec, body, path):
+                self._handle_openai_passthrough(rec, json.dumps(req).encode())
+            return
+        if path in ("/api/pull", "/api/create", "/api/copy"):
+            self._send_error_json(
+                f"{rec.canonical} is served by llama-server and is not an "
+                f"ollama model; it cannot be pulled, created or copied", 400)
+            return
+        self._proxy(body)
+
+    def do_DELETE(self):
+        body = self._read_body()
+        _, model = self._model_of(body)
+        rec = self._model_for(model)
+        if rec is not None:
+            self._send_error_json(
+                f"{rec.canonical} is not an ollama model and cannot be "
+                f"deleted here", 400)
+            return
+        self._proxy(body)
+
+    def do_PUT(self):
+        self._proxy(self._read_body())
+
+
+def _idle_watchdog(models: ModelSet) -> None:
+    """Poll for idle backends and release the memory each is holding.
+
+    A thread rather than a timer armed at the end of each request, because the
+    things being watched outlive individual requests and, after a router
+    restart, were not even started by this process. Each model is judged on its
+    own last_used, though in practice only one is ever loaded.
+    """
+    while True:
+        time.sleep(30)
+        for rec in models:
+            try:
+                rec.supervisor.stop_if_idle()
+            except Exception as exc:  # a dead watchdog is worse than a slow one
+                log(f"idle watchdog ({rec.canonical}): {exc}")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--listen", action="append", metavar="ADDR",
+                    help="address to bind; repeatable, so one router can serve "
+                         "a loopback client and a container reaching it over "
+                         "the docker0 bridge at once "
+                         "(default: 127.0.0.1:11434)")
+    ap.add_argument("--ollama", default="172.17.0.1:11434",
+                    help="the real ollama server (default: %(default)s)")
+    ap.add_argument("--models", metavar="PATH",
+                    default=os.path.expanduser("~/.config/dflash/models.json"),
+                    help="JSON list of the models to serve; each entry has "
+                         "\"names\" (first is canonical, rest are aliases), "
+                         "\"backend\" as host:port, and \"launcher\". Optional "
+                         "cosmetic keys: family, architecture, param_size, "
+                         "quant, size, mtime_from (default: %(default)s)")
+    ap.add_argument("--no-autostart", action="store_true",
+                    help="never spawn llama-server; require it to be running")
+    ap.add_argument("--log-dir", default="/var/log/dflash",
+                    help="directory for each backend's stdout and stderr, one "
+                         "<canonical-name>.log per model. Created by "
+                         "tmpfiles.d/dflash.conf, which a --user service cannot "
+                         "do for itself (default: %(default)s)")
+    ap.add_argument("--ready-wait", type=float, default=20.0,
+                    help="seconds a chat request waits for the backend before "
+                         "answering with a progress line instead (default: %(default)s)")
+    ap.add_argument("--busy-wait", type=float, default=20.0,
+                    help="seconds a request waits for its turn when the gate is "
+                         "full, before answering with a line saying which model "
+                         "is busy (default: %(default)s)")
+    ap.add_argument("--concurrency", type=int, default=1,
+                    help="how many requests may generate at once, across all "
+                         "models. 1 is right for a CPU host, where a second "
+                         "request halves the first rather than overlapping it. "
+                         "On a GPU host raise it and give the backend as many "
+                         "slots (llama-server --parallel N) -- that divides the "
+                         "context N ways, so set both together "
+                         "(default: %(default)s)")
+    ap.add_argument("--load-budget", type=float, default=1800.0,
+                    help="seconds to allow for a cold model load "
+                         "(default: %(default)s)")
+    ap.add_argument("--idle-timeout", type=float, default=600.0,
+                    help="seconds without a request for a model after which its "
+                         "llama-server is stopped, releasing the ~183 GiB it "
+                         "holds resident. Only one model is loaded at a time "
+                         "regardless; this is what frees the slot when nobody "
+                         "is asking for anything (default: %(default)s)")
+    ap.add_argument("--min-residency", type=float, default=300.0,
+                    help="seconds a freshly loaded model is safe from eviction. "
+                         "Without it two clients wanting two models evict each "
+                         "other indefinitely: observed on vinet, qwen evicted "
+                         "for spark and spark evicted for qwen 56 s later, each "
+                         "swap costing a ~90 s reload to serve seconds of work. "
+                         "A model younger than this is not evicted; the other "
+                         "caller is told the host is occupied and backs off, "
+                         "which is what it already does. This PACES the swaps "
+                         "at one per floor-plus-load rather than stopping them "
+                         "(default: %(default)s)")
+    ap.add_argument("--check", action="store_true",
+                    help="probe ollama and every model's backend, then exit")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    cfg = ap.parse_args()
+
+    # argparse's append action cannot carry a default without appending to it,
+    # so the default is applied here instead.
+    cfg.listen = cfg.listen or ["127.0.0.1:11434"]
+
+    ollama = Upstream(cfg.ollama)
+    models = load_models(cfg.models, cfg)
+
+    if cfg.check:
+        ok = True
+        up = ollama.alive("/")
+        print(f"ollama {ollama.addr}: {'reachable' if up else 'UNREACHABLE'}")
+        ok &= up
+        explain = {
+            "healthy": "healthy",
+            "loading": "listening but still loading the model (503)",
+            "down": "not running (will be autostarted)",
+            "failed": "running but FAILED: answers /health with a refusal after having "
+                      "served (will be restarted)",
+        }
+        for rec in models:
+            print(f"{rec.canonical}")
+            for alias in rec.names[1:]:
+                print(f"  alias    {alias}")
+            print(f"  backend  {rec.backend.addr}: "
+                  f"{explain[rec.supervisor.probe()]}")
+            present = os.access(rec.launcher, os.X_OK)
+            print(f"  launcher {rec.launcher} "
+                  f"({'present' if present else 'MISSING'})")
+            print(f"  log      {rec.backend_log}")
+            ok &= present
+        return 0 if ok else 1
+
+    Handler.cfg = cfg
+    Handler.ollama = ollama
+    Handler.models = models
+    Handler.gate = RequestGate(cfg.busy_wait, cfg.concurrency)
+
+    # The default backlog of 5 is far too small for a server that Studio, the
+    # ollama CLI and any polling client all hit at once.
+    ThreadingHTTPServer.request_queue_size = 128
+    ThreadingHTTPServer.allow_reuse_address = True
+    servers = []
+    for addr in cfg.listen:
+        host, _, port = addr.rpartition(":")
+        srv = ThreadingHTTPServer((host or "127.0.0.1", int(port)), Handler)
+        srv.daemon_threads = True
+        servers.append(srv)
+        log(f"listening on {addr}")
+    for rec in models:
+        log(f"  {rec.canonical}  -> llama-server {rec.backend.addr}")
+        for alias in rec.names[1:]:
+            log(f"  {alias}  (alias for the above)")
+    log(f"  everything else   -> ollama {ollama.addr}")
+    log(f"  one model loaded at a time; starting one stops the other")
+    if cfg.concurrency == 1:
+        log(f"  one request at a time; waits up to {cfg.busy_wait:.0f}s for its turn")
+    else:
+        log(f"  up to {cfg.concurrency} requests at once; "
+            f"waits up to {cfg.busy_wait:.0f}s for a slot")
+    if cfg.idle_timeout > 0:
+        log(f"  a backend stops after {cfg.idle_timeout:.0f}s idle")
+        # Started here and nowhere else: this thread belongs to idle_timeout,
+        # not to the residency floor. Indenting it under any other condition
+        # switches the watchdog off for whoever turns that other thing off.
+        threading.Thread(target=_idle_watchdog, args=(models,),
+                         daemon=True).start()
+    if cfg.min_residency > 0:
+        log(f"  a loaded backend is not evicted for its first "
+            f"{cfg.min_residency:.0f}s")
+
+    # All but one server get their own thread; the last keeps the main thread,
+    # so Ctrl-C is still delivered here rather than into a daemon.
+    for srv in servers[:-1]:
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        servers[-1].serve_forever()
+    except KeyboardInterrupt:
+        log("shutting down")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except ConfigError as exc:
+        print(f"ollama-dflash-router: {exc}", file=sys.stderr)
+        sys.exit(2)
+    except OSError as exc:
+        print(f"ollama-dflash-router: {exc}", file=sys.stderr)
+        sys.exit(1)

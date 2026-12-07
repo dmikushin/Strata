@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Prepare the Qwen4-35B-A3B pack for the main `strata` engine (STRATA_GEOMETRY=q4_lite), following
-# docs/QWEN4_35B.md of the tree in engine-q4. Same conventions as the old pack.sh: every step logged under logs/.
+# docs/QWEN4_35B.md of the tree in engine-q4. Every step is logged under logs/.
 set -euo pipefail
 
 ROOT=/opt/strata-omen
@@ -27,5 +27,5 @@ python3 "$TREE/terminal/tools/make_profile.py" --no-base --n-layer 40 --n-expert
 # 4. The published MTP sidecar as the engine's drafter runtime (core/mtp.cpp speaks Flash-Next's fc_* layout).
 python3 "$TREE/terminal/tools/mtp_qwen4_rt.py" --gguf "$MTP" --out "$ROOT/mtp/rt" 2>&1 | tee "$ROOT/logs/q4-mtp-rt.log"
 
-echo "pack-q4: done"
+echo "pack: done"
 ls -la "$ROOT/pack" "$ROOT/mtp/rt" "$PROFILE" | tee -a "$ROOT/logs/q4-pack.log"
