@@ -19202,7 +19202,7 @@ int main(int argc, char** argv) {
                 }
                 if (save) {
                     if (!live_ok || live.empty()) { refuse("no complete session to save"); continue; }
-                    size_t bytes = 0, kept = 0;
+                    size_t bytes = 0, kept = 0, ckpt_tokens = 0;
                     double capture_ms = 0;
                     try {
                         // RAM PREFLIGHT for the save (not a reservation), BEFORE anything is copied: the deepest
@@ -19258,6 +19258,9 @@ int main(int argc, char** argv) {
                             continue;
                         }
                         kept = disk_checks.size();
+                        // what a restore of this file can resume from: the kept checkpoint's own tokens (its ids are
+                        // a prefix of the live ones, so a prompt sharing fewer tokens than that cannot use it)
+                        for (const auto& c : disk_checks) ckpt_tokens = std::max(ckpt_tokens, c.ids.size());
 #ifdef STRATA_WITH_LOOP
                         const strata::core::ConversationView view{live, live_imgs, disk_checks, cvec_cached, loop_key_cached};
 #else
@@ -19289,13 +19292,15 @@ int main(int argc, char** argv) {
                         refuse("not enough RAM to save the session", strata::core::SessionError::memory);
                         continue;
                     }
-                    std::fprintf(stderr, "strata serve: session saved %zu tokens, %zu of %zu checkpoints, %zu bytes to %s "
-                                 "in %.1f ms (state %.1f ms)\n", live.size(), kept, checks.size(), bytes,
-                                 path.c_str(), ms(), capture_ms);
-                    std::printf("SAVED %zu %zu %.1f\n", live.size(), bytes, ms());
+                    std::fprintf(stderr, "strata serve: session saved %zu tokens, %zu of %zu checkpoints (the kept one "
+                                 "covers %zu tokens), %zu bytes to %s in %.1f ms (state %.1f ms)\n", live.size(), kept,
+                                 checks.size(), ckpt_tokens, bytes, path.c_str(), ms(), capture_ms);
+                    // SAVED <live tokens> <bytes> <ms> <tokens the kept checkpoint covers>: a restore of this file
+                    // resumes from the checkpoint, and only for a prompt that reaches it.
+                    std::printf("SAVED %zu %zu %.1f %zu\n", live.size(), bytes, ms(), ckpt_tokens);
                 } else {
                     strata::core::SavedConversation image;
-                    size_t bytes = 0;
+                    size_t bytes = 0, ckpt_tokens = 0;
                     try {
                         // bounds this session can ever restore (geometry, layer range, tokens, checkpoints, every
                         // state and K/V part), checked as the file is parsed and before each array is allocated; the
@@ -19358,6 +19363,7 @@ int main(int argc, char** argv) {
                     live = std::move(image.live.ids);
                     live_imgs = std::move(image.live.imgs);
                     checks = std::move(image.checkpoints);
+                    for (const ConvCheckpoint& c : checks) ckpt_tokens = std::max(ckpt_tokens, c.ids.size());
                     for (const ConvCheckpoint& c : checks) check_clock = std::max(check_clock, c.used);
                     cvec_cached = image.cvec;
 #ifdef STRATA_WITH_LOOP
@@ -19371,10 +19377,11 @@ int main(int argc, char** argv) {
                                              "replaces the live one; dropped %zu parked conversation%s\n", n_parked,
                                      n_parked == 1 ? "" : "s");
                     }
-                    std::fprintf(stderr, "strata serve: session restored %zu tokens, %zu checkpoints, %zu bytes from %s "
-                                 "in %.1f ms (read+check %.1f ms)\n", live.size(), checks.size(), bytes, path.c_str(),
-                                 ms(), read_ms);
-                    std::printf("RESTORED %zu %zu %.1f\n", live.size(), bytes, ms());
+                    std::fprintf(stderr, "strata serve: session restored %zu tokens, %zu checkpoints (the deepest covers "
+                                 "%zu tokens), %zu bytes from %s in %.1f ms (read+check %.1f ms)\n", live.size(),
+                                 checks.size(), ckpt_tokens, bytes, path.c_str(), ms(), read_ms);
+                    // RESTORED <live tokens> <bytes> <ms> <tokens the deepest checkpoint covers>
+                    std::printf("RESTORED %zu %zu %.1f %zu\n", live.size(), bytes, ms(), ckpt_tokens);
                 }
                 std::fflush(stdout);
                 continue;

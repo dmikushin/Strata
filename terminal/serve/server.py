@@ -3186,7 +3186,9 @@ class StrataEngine:
 
     def _session_file(self, action: str, path: str) -> dict:
         """Disk sessions: `SAVE <path>` / `RESTORE <path>` between requests (the caller holds the service FIFO).
-        -> {"tokens", "bytes", "ms"}.  SessionRefused (kind, published) when the engine refused or failed the file and
+        -> {"tokens", "bytes", "ms", "checkpoint"}: the file's live tokens and, when the engine reports it, the
+        tokens its checkpoint covers (what a restore can resume from; None when it does not say).
+        SessionRefused (kind, published) when the engine refused or failed the file and
         is still in step (`SERR <kind> <0|1> <reason>`).  Any line this exchange does not allow - an unknown or
         malformed one, a bare ERR, an answer with negative counts or a non-finite time - means the two sides lost
         step: the engine is ended (EngineDied) and the next request starts it again.  EngineDied also when it ended
@@ -3272,14 +3274,19 @@ class StrataEngine:
                 raise SessionRefused(parts[1], parts[3].strip(), parts[2] == "1")
             if head == want:
                 try:
-                    if len(f) != 4:
+                    if len(f) not in (4, 5):
                         raise ValueError
                     tokens, size, ms = count(f[1]), count(f[2]), float(f[3])
                     if not math.isfinite(ms) or ms < 0:
                         raise ValueError
+                    # the tokens the file's checkpoint covers (a file holds one): what a restore can resume from.
+                    # An engine that does not report it leaves it None, and the caller must not restore on a guess.
+                    checkpoint = count(f[4]) if len(f) == 5 else None
+                    if checkpoint is not None and checkpoint > tokens:
+                        raise ValueError
                 except ValueError:
                     raise out_of_step(line) from None
-                return {"tokens": tokens, "bytes": size, "ms": ms}
+                return {"tokens": tokens, "bytes": size, "ms": ms, "checkpoint": checkpoint}
             if head == "INFO" or head == "WARN":          # engine log lines may interleave; they are not answers
                 heard = time.monotonic()
                 continue

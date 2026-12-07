@@ -24,6 +24,16 @@ Matching is on exact token ids, the same rule the engine applies: each file keep
 holds. Only files named `tier-*` are this module's; anything else in the directory (a manual
 /slots/0?action=save) is never read, replaced or deleted. Requests with images are left alone: their
 identity is not the token ids alone.
+
+THE CHECKPOINT. A session file carries ONE checkpoint, and a restore resumes from that checkpoint, not from
+the longer live state the file also holds. The engine reuses a state only when its tokens are exactly the
+start of the request and it is shorter than the request, so a prompt that diverges before the checkpoint - the
+same text with another question - gains nothing from a restore and loses the live conversation it replaced.
+Measured on omen: a branch prompt of 38,920 tokens against a file of 38,957 live tokens restored the file and
+read all 38,920 tokens; the continuation of the same conversation reused 38,916. So each file also records the
+length of its checkpoint, and a file is restored only when the prompt reaches that length. A file without a
+recorded checkpoint length (written by an older server) is never restored: an unknown resume point must not
+replace a live conversation.
 """
 from __future__ import annotations
 
@@ -49,8 +59,9 @@ def common_prefix(a: np.ndarray, b: np.ndarray) -> int:
 
 
 class Entry:
-    def __init__(self, name: str, ids: np.ndarray, size: int, used: float):
+    def __init__(self, name: str, ids: np.ndarray, size: int, used: float, checkpoint: int | None = None):
         self.name, self.ids, self.size, self.used = name, ids, size, used
+        self.checkpoint = checkpoint            # the tokens the file's checkpoint covers; None = not recorded
 
 
 class DiskTier:
@@ -68,6 +79,26 @@ class DiskTier:
     def _paths(self, name: str) -> tuple[str, str]:
         return os.path.join(self.dir, name + ".bin"), os.path.join(self.dir, name + ".ids")
 
+    def _ckpt_path(self, name: str) -> str:
+        return os.path.join(self.dir, name + ".ckpt")
+
+    def _write_ckpt(self, name: str, checkpoint: int | None) -> None:
+        path = self._ckpt_path(name)
+        if checkpoint is None:
+            return
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(str(int(checkpoint)))
+        os.replace(tmp, path)
+
+    def _read_ckpt(self, name: str) -> int | None:
+        try:
+            with open(self._ckpt_path(name)) as f:
+                value = int(f.read().strip())
+        except (OSError, ValueError):
+            return None
+        return value if value >= 0 else None
+
     def _load(self) -> None:
         """Rebuild the index from the directory: files survive a restart of the same engine version."""
         names = {f[:-4] for f in os.listdir(self.dir) if f.startswith(PREFIX) and f.endswith((".bin", ".ids"))}
@@ -77,14 +108,16 @@ class DiskTier:
                 self._remove(name, why="incomplete pair")      # a crash between the two writes
                 continue
             ids = np.fromfile(ids_path, dtype=np.uint32)
-            self.entries[name] = Entry(name, ids, os.path.getsize(bin_path), os.path.getmtime(bin_path))
+            self.entries[name] = Entry(name, ids, os.path.getsize(bin_path), os.path.getmtime(bin_path),
+                                       self._read_ckpt(name))
         if self.entries:
             total = sum(e.size for e in self.entries.values())
+            unknown = sum(1 for e in self.entries.values() if e.checkpoint is None)
             self.log(f"[strata] disk tier: {len(self.entries)} saved conversations, {total / (1 << 30):.1f} GiB "
-                     f"in {self.dir}")
+                     f"in {self.dir}" + (f"; {unknown} without a recorded checkpoint are never restored" if unknown else ""))
 
     def _remove(self, name: str, why: str) -> None:
-        for path in self._paths(name):
+        for path in (*self._paths(name), self._ckpt_path(name)):
             try:
                 os.unlink(path)
             except FileNotFoundError:
@@ -119,7 +152,14 @@ class DiskTier:
 
         best, best_shared = None, 0
         for entry in self.entries.values():
+            # A restored file resumes from its checkpoint, and only for a prompt that starts with the checkpoint's
+            # tokens and is longer than it (the engine's own rule). Any other file would be restored for nothing and
+            # would take the live conversation with it, so it is not a candidate at all.
+            if entry.checkpoint is None or entry.checkpoint >= len(prompt):
+                continue
             shared = common_prefix(prompt, entry.ids)
+            if shared < entry.checkpoint:
+                continue
             if shared > best_shared:
                 best, best_shared = entry, shared
         if best is not None and best_shared >= self.min_tokens and best_shared >= live_shared + self.min_gain:
@@ -157,9 +197,12 @@ class DiskTier:
         tmp = ids_path + ".tmp"
         saved.tofile(tmp)
         os.replace(tmp, ids_path)
-        self.entries[name] = Entry(name, saved, int(r["bytes"]), time.time())
+        checkpoint = r.get("checkpoint")         # what a restore of this file can resume from
+        self._write_ckpt(name, checkpoint)
+        self.entries[name] = Entry(name, saved, int(r["bytes"]), time.time(), checkpoint)
         self.log(f"[strata] disk tier: saved {len(saved)} tokens to {name} ({int(r['bytes']) / (1 << 30):.2f} GiB, "
-                 f"{float(r['ms']):.0f} ms)" + (f", replacing {covering.name}" if covering is not None else ""))
+                 f"{float(r['ms']):.0f} ms, checkpoint {checkpoint if checkpoint is not None else 'unknown'})"
+                 + (f", replacing {covering.name}" if covering is not None else ""))
         if covering is not None:
             self._remove(covering.name, why=f"superseded by {name}")
         self._evict()
@@ -176,6 +219,10 @@ class DiskTier:
             return
         entry.used = time.time()
         os.utime(bin_path)
+        reported = r.get("checkpoint")
+        if reported is not None and int(reported) != entry.checkpoint:
+            entry.checkpoint = int(reported)     # the file says what it can resume from; keep the sidecar in step
+            self._write_ckpt(entry.name, entry.checkpoint)
         engine.live = {"proc": engine.proc, "prompt_len": int(r["tokens"]),
                        "ids": entry.ids[:int(r["tokens"])].tolist()}
         self.log(f"[strata] disk tier: restored {int(r['tokens'])} tokens from {entry.name} in {float(r['ms']):.0f} ms "
