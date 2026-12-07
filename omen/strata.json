@@ -3,7 +3,7 @@
  "cwd": "/opt/strata-omen/engine-q4/terminal",
  "tokenizer": "/opt/strata-omen/pack/tokenizer",
  "model_name": "strata",
- "log": "/opt/strata-omen/logs/context/engine-q4-262144.log",
+ "log": "/opt/strata-omen/logs/context/engine-q4-1048576.log",
  "env": {
   "STRATA_ROUTE_TAIL_SKIP": "0",
   "STRATA_PREFILL_CPU_SHARE": "0"
