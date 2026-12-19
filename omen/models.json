@@ -1,0 +1,15 @@
+[
+  {
+    "names": [
+      "strata",
+      "omen/strata"
+    ],
+    "backend": "127.0.0.1:8098",
+    "launcher": "/opt/strata-omen/strata-server",
+    "family": "muse",
+    "architecture": "muse-glimmer-1.5-30b",
+    "param_size": "30B",
+    "quant": "INT4",
+    "context": 65536
+  }
+]

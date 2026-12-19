@@ -18,6 +18,8 @@ from tokenizers.decoders import DecodeStream
 from glimmer_protocol import Channels, Policy, fail, history
 
 MODEL = "muse-glimmer"
+# Names the router (models.json) may send; the canonical name here is the model's own identity.
+MODEL_NAMES = (MODEL, "strata", "omen/strata")
 EFFORTS = ("low", "medium", "high", "xhigh")
 
 
@@ -95,7 +97,7 @@ class Runner:
     def complete(self, request, send=None):
         if not isinstance(request, dict):
             fail("expected a JSON object")
-        if request.get("model", MODEL) != MODEL:
+        if request.get("model", MODEL) not in MODEL_NAMES:
             fail("unknown model")
         if request.get("n", 1) != 1 or request.get("response_format"):
             fail("expected one completion without response_format")
@@ -125,7 +127,8 @@ class Runner:
         feedback = bool(policy.stops)
         params.update(ids=ids, max_tokens=limit, stream=stream or feedback,
                       feedback=feedback, reuse=request.get("prefix_cache", True))
-        meta = dict(id="chatcmpl-" + uuid.uuid4().hex, created=int(time.time()), model=MODEL)
+        meta = dict(id="chatcmpl-" + uuid.uuid4().hex, created=int(time.time()),
+                    model=request.get("model", MODEL))
 
         def chunk(delta, finish=None):
             if stream:
