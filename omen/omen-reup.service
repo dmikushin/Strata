@@ -1,0 +1,7 @@
+[Unit]
+Description=Bring the omen model back when omen-router has refused to reload it
+After=omen-router.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/strata-omen/omen-reup.py

@@ -1,0 +1,10 @@
+[Unit]
+Description=Check every 30 s whether omen-router needs the model brought back
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=30s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
