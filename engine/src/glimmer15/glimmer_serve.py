@@ -165,6 +165,11 @@ class Runner:
                      total_tokens=len(ids) + len(output),
                      prompt_tokens_details=dict(cached_tokens=row["cached_tokens"]))
         row["prefill_ms"] = row["pp_s"] * 1000
+        # One line per served request goes to the backend log: prompt/cached shows whether the
+        # previous prompt's prefix was reused or the whole prompt was read again.
+        print(f"served prompt={usage['prompt_tokens']} cached={row['cached_tokens']} "
+              f"out={usage['completion_tokens']} pp_s={row['pp_s']:.2f} "
+              f"tok_s={row['tok_s']:.1f} tau={row['tau']:.2f}", file=sys.stderr, flush=True)
         if stream:
             chunk({}, finish)
             if opts.get("include_usage"):
