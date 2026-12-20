@@ -66,8 +66,12 @@ __attribute__((noinline)) void gdb_wait(const char* why){
     if(n>0)(void)!write(2,buf,size_t(n));
     pid_t child=fork();
     if(child==0){
+        const pid_t parent=getppid();
         for(int i=0;i<GDB_WAIT_S;i++){
             sleep(1);
+            // The runner is gone: exit at once, it was holding the runner's stdout pipe open and
+            // the server would wait for EOF that never comes until this child is gone.
+            if(getppid()!=parent)_exit(0);
             char path[64],line[256];bool traced=false;
             snprintf(path,sizeof(path),"/proc/%d/status",pid);
             FILE* f=fopen(path,"r");
@@ -907,7 +911,12 @@ struct Session {
             if(!graph||directed||!env("GLIMMER_BUCKETS",1))return limit;
             return std::min(limit,need<=512?512:need<=1024?1024:need<=2048?2048:limit);
         };
-        int live=bucket(p+16);
+        // The ragged tail is padded to a 128-row block (pad tokens past p). With a reused prefix the
+        // last shadow() sits at pos p-last and is last+pad rows wide, so its capacity has to cover
+        // p+pad: a bucket chosen from p+16 poisoned the target state (begin: pos > cap-rows) and the
+        // failure surfaced much later as "commit state mismatch". Observed: p=494, cached=172,
+        // batch=256, last=66, pad=62 -> shadow(128) at pos 428 against a 512-cell bucket.
+        int live=bucket(p+pad+16);
         auto capture_decode=[&](Rank& r){
             r.cfg.bucket=live;
             r.engine=std::make_unique<t::Engine>(r.cfg,r.w,r);

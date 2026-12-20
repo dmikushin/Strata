@@ -12,7 +12,7 @@
 # Exit codes: 0 attached, 3 no stopped runner.
 set -uo pipefail
 
-OUT=${OUT:-$HOME/scratch/strata/glimmer-crash-gdb.log}
+OUT=${OUT:-/home/marcusmae/scratch/strata/glimmer-crash-gdb.log}
 KEEP_STOPPED=0
 [[ ${1:-} == "--keep-stopped" ]] && KEEP_STOPPED=1
 
