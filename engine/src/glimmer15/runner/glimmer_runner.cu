@@ -23,6 +23,9 @@
 #include <omp.h>
 #include <exception>
 #include <cstdlib>
+#include <cstdio>
+#include <csignal>
+#include <unistd.h>
 
 namespace {
 using namespace glimmer;
@@ -44,6 +47,51 @@ void ck(cudaError_t rc,int line){
 void require(bool ok,string why){if(!ok)throw std::runtime_error(why);}
 double now(){return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();}
 int env(const char* key,int fallback){return getenv(key)?std::stoi(getenv(key)):fallback;}
+
+// Crash capture (GLIMMER_GDB_ON_FAIL=1): on an internal failure or a fatal signal print what failed,
+// then stop the process with SIGSTOP so a debugger can look at the live call stack
+// (gdb -p <pid>; yama ptrace_scope=1 needs root). After the debugger continues (SIGCONT) the
+// process carries on as it would have without the mode. If nobody attaches within GDB_WAIT_S s,
+// a child process sends SIGCONT so an unattended crash still ends.
+constexpr int GDB_WAIT_S=300;
+bool gdb_on_fail=false;
+volatile sig_atomic_t gdb_waiting=0;
+__attribute__((noinline)) void gdb_wait(const char* why){
+    if(!gdb_on_fail||gdb_waiting)return;
+    gdb_waiting=1;
+    const int pid=int(getpid());
+    char buf[256];
+    int n=snprintf(buf,sizeof(buf),"glimmer: %s -- pid %d stopped for gdb (gdb -p %d; SIGCONT to continue)\n",
+                   why,pid,pid);
+    if(n>0)(void)!write(2,buf,size_t(n));
+    pid_t child=fork();
+    if(child==0){
+        for(int i=0;i<GDB_WAIT_S;i++){
+            sleep(1);
+            char path[64],line[256];bool traced=false;
+            snprintf(path,sizeof(path),"/proc/%d/status",pid);
+            FILE* f=fopen(path,"r");
+            if(f){
+                while(fgets(line,sizeof(line),f))
+                    if(!strncmp(line,"TracerPid:",10)){traced=atoi(line+10)!=0;break;}
+                fclose(f);
+            }
+            if(traced)_exit(0);
+        }
+        kill(pid,SIGCONT);
+        _exit(0);
+    }
+    raise(SIGSTOP);
+    n=snprintf(buf,sizeof(buf),"glimmer: pid %d continued after gdb\n",pid);
+    if(n>0)(void)!write(2,buf,size_t(n));
+}
+void on_fatal_signal(int sig){
+    char buf[64];int n=snprintf(buf,sizeof(buf),"glimmer: fatal signal %d\n",sig);
+    if(n>0)(void)!write(2,buf,size_t(n));
+    gdb_wait("fatal signal");
+    signal(sig,SIG_DFL);
+    raise(sig);
+}
 
 __global__ void lookup(l::Weight w,const int *ids,B *out,const t::State *from,bool raw=false){
     int r=blockIdx.x,token=ids[(from?from->pos:0)+r];
@@ -692,10 +740,19 @@ struct Rank: t::Linear {
         use();int v;
         CU(cudaMemcpy(&v,&state->anchor,4,cudaMemcpyDeviceToHost));return v;
     }
-    void validate(int expected){
+    __attribute__((noinline)) void validate(int expected){
         use();t::State a;d::State b;
         CU(cudaMemcpy(&a,w.state,sizeof(a),cudaMemcpyDeviceToHost));
         CU(cudaMemcpy(&b,state,sizeof(b),cudaMemcpyDeviceToHost));
+        if(a.error||a.pending||a.pos!=b.pos||b.pos!=expected){
+            std::ostringstream os;
+            os<<"validate mismatch: expected "<<expected<<"; target pos "<<a.pos<<" pending "<<a.pending
+              <<" accepted "<<a.accepted<<" error "<<a.error
+              <<"; draft anchor "<<b.anchor<<" pos "<<b.pos<<" committed "<<b.committed_count
+              <<" remaining "<<b.remaining<<" stopped "<<b.stopped<<" commit_k "<<b.commit_k;
+            cerr<<os.str()<<"\n";
+            gdb_wait("commit state mismatch");
+        }
         require(!a.error&&!a.pending&&a.pos==b.pos&&b.pos==expected,"commit state mismatch");
     }
 };
@@ -1022,6 +1079,8 @@ struct Session {
 };
 }
 int main(int argc,char** argv){
+    gdb_on_fail=getenv("GLIMMER_GDB_ON_FAIL")!=nullptr;
+    if(gdb_on_fail)for(int sig:{SIGSEGV,SIGABRT,SIGBUS,SIGFPE,SIGILL})signal(sig,on_fatal_signal);
     try{
         auto setting=[](const char* name,const char* fallback){
             return string(getenv(name)?getenv(name):fallback);
@@ -1105,5 +1164,5 @@ int main(int argc,char** argv){
             active->run(t);
         }
         return 0;
-    }catch(const std::exception& e){cerr<<"FAIL "<<e.what()<<"\n";return 1;}
+    }catch(const std::exception& e){cerr<<"FAIL "<<e.what()<<"\n";gdb_wait(e.what());return 1;}
 }
