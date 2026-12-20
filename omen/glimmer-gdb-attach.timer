@@ -1,0 +1,10 @@
+[Unit]
+Description=Look every 15 s for a glimmer_runner waiting for gdb
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=15s
+AccuracySec=3s
+
+[Install]
+WantedBy=timers.target

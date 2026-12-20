@@ -1,0 +1,6 @@
+[Unit]
+Description=Attach gdb to a glimmer_runner stopped by GLIMMER_GDB_ON_FAIL
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash -c '/opt/strata-omen/glimmer-gdb-attach.sh || true'
