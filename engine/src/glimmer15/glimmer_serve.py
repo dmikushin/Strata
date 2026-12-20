@@ -5,10 +5,11 @@ import json
 import re
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from jinja2.sandbox import ImmutableSandboxedEnvironment
@@ -229,7 +230,11 @@ class Handler(BaseHTTPRequestHandler):
             size = int(self.headers.get("Content-Length", 0))
             if not 0 < size <= 1048576:
                 fail("expected 1 to 1048576 bytes")
-            result = self.server.runner.complete(json.loads(self.rfile.read(size)), event)
+            request = json.loads(self.rfile.read(size))
+            # The runner takes one request at a time; the lock keeps the queue here, in the
+            # server, while /health and /v1/models still answer from other threads.
+            with self.server.chat_lock:
+                result = self.server.runner.complete(request, event)
             if started:
                 return event(None)
         except (ValueError, RecursionError) as exc:
@@ -292,8 +297,9 @@ def main():
         if args.command == "chat":
             chat(runner, args.prompt)
         else:
-            with HTTPServer((args.host, args.port), Handler) as server:
+            with ThreadingHTTPServer((args.host, args.port), Handler) as server:
                 server.runner = runner
+                server.chat_lock = threading.Lock()
                 print(f"Serving on {server.server_address}", file=sys.stderr, flush=True)
                 server.serve_forever()
     finally:
