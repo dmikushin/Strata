@@ -1124,7 +1124,11 @@ int main(int argc,char** argv){
         vector<Case> tests;int cap=32;
         if(serve){
             require(devices==1||devices==2||devices==4,"invalid device count");
-            require(capacity>=32&&capacity<=65536,"capacity must be in [32,65536]");
+            // The 65536 ceiling was a guard, not a memory limit: on one 24 GiB card the weights take
+            // ~16.6 GB, the attention split workspace is batch*heads*ceil(capacity/chunk)*520 B and the
+            // full-attention KV is capacity*160 B per buffer (13 layers, K+V). With GLIMMER_CHUNK=1024
+            // capacity 262144 keeps the workspace at 2.18 GB (+0.8 GB KV) beside them.
+            require(capacity>=32&&capacity<=1048576,"capacity must be in [32,1048576]");
             require(!getenv("GLIMMER_TEACHER")&&!getenv("GLIMMER_AUDIT")&&!getenv("GLIMMER_PP_SAVE")
                     &&!env("GLIMMER_REPLAY_ACCEPTANCE",0),"disable diagnostics for stdio");
             if(devices>1)setenv("GLIMMER_DRAFT_TP","2",0);
