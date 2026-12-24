@@ -16,7 +16,7 @@ SHARDS=(
 DRAFTER="$MODEL/packed-int4-assistant/model.safetensors"
 CMD=("$GLM/.venv/bin/python3" "$GLM/glimmer_serve.py" serve
  --model-dir "$MODEL" --runner "$GLM/build/glimmer_runner" --gpus 1
- --host 127.0.0.1 --port 8098 --max-context 65536
+ --host 127.0.0.1 --port 8098 --max-context 524288
  --cvec "$CVEC" --cvec-scale 1.0 --cvec-layers 1:51)
 case "${1:-}" in
  --print-cmd) printf '%q ' "${CMD[@]}"; printf '\n'; exit ;;
@@ -36,6 +36,9 @@ cd "$GLM"
 export LD_LIBRARY_PATH=/opt/cuda/lib64
 export CUDA_MODULE_LOADING=EAGER
 export OMP_NUM_THREADS=8
+# 512k context on one 24 GiB card: attention split workspace = batch*heads*ceil(capacity/chunk)*520 B;
+# chunk 1024 keeps it at 4.36 GB (512 splits) and the full-attention KV is 2.18 GB.
+export GLIMMER_CHUNK=1024
 # On an internal failure the runner stops itself (SIGSTOP) so gdb can attach; see omen-reup.py's sibling
 # glimmer-gdb-attach.sh and the cron watch. Set to 0/remove to go back to immediate exit.
 export GLIMMER_GDB_ON_FAIL=1

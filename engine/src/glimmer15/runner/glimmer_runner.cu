@@ -1124,7 +1124,9 @@ int main(int argc,char** argv){
         vector<Case> tests;int cap=32;
         if(serve){
             require(devices==1||devices==2||devices==4,"invalid device count");
-            require(capacity>=32&&capacity<=65536,"capacity must be in [32,65536]");
+            // Guard lifted from 65536: 524288 fits a 24 GiB card with GLIMMER_CHUNK=1024 (attention
+            // split workspace batch*heads*ceil(capacity/chunk)*520 B = 4.36 GB, full-attention KV 2.18 GB).
+            require(capacity>=32&&capacity<=1048576,"capacity must be in [32,1048576]");
             require(!getenv("GLIMMER_TEACHER")&&!getenv("GLIMMER_AUDIT")&&!getenv("GLIMMER_PP_SAVE")
                     &&!env("GLIMMER_REPLAY_ACCEPTANCE",0),"disable diagnostics for stdio");
             if(devices>1)setenv("GLIMMER_DRAFT_TP","2",0);

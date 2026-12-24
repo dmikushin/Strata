@@ -10,6 +10,6 @@
     "architecture": "muse-glimmer-1.5-30b",
     "param_size": "30B",
     "quant": "INT4",
-    "context": 65536
+    "context": 524288
   }
 ]
