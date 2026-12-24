@@ -36,9 +36,10 @@ cd "$GLM"
 export LD_LIBRARY_PATH=/opt/cuda/lib64
 export CUDA_MODULE_LOADING=EAGER
 export OMP_NUM_THREADS=8
-# 512k context on one 24 GiB card: attention split workspace = batch*heads*ceil(capacity/chunk)*520 B;
-# chunk 1024 keeps it at 4.36 GB (512 splits) and the full-attention KV is 2.18 GB.
-export GLIMMER_CHUNK=1024
+# 512k context on one 24 GiB card: attention split workspace = batch*heads*ceil(capacity/chunk)*520 B.
+# chunk 512 with the prefill width at 256 rows keeps it at 4.36 GB (1024 splits); KV is 2.18 GB.
+export GLIMMER_CHUNK=512
+export GLIMMER_PREFILL=256
 # On an internal failure the runner stops itself (SIGSTOP) so gdb can attach; see omen-reup.py's sibling
 # glimmer-gdb-attach.sh and the cron watch. Set to 0/remove to go back to immediate exit.
 export GLIMMER_GDB_ON_FAIL=1
