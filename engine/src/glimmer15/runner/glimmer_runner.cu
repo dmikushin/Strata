@@ -28,6 +28,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <map>
 #include <sys/stat.h>
 
 namespace {
@@ -61,7 +62,7 @@ string ids_sha1_16(const vector<int>& ids){
         msg[4*i]=v&255;msg[4*i+1]=(v>>8)&255;msg[4*i+2]=(v>>16)&255;msg[4*i+3]=v>>24;
     }
     msg[ids.size()*4]=0x80;
-    size_t total=((msg.size()+7)/64)*64;msg.resize(total);
+    size_t total=((msg.size()+63)/64)*64;msg.resize(total);
     for(int i=0;i<8;i++)msg[total-1-i]=uint8_t(bits>>(8*i));
     uint32_t h0=0x67452301u,h1=0xEFCDAB89u,h2=0x98BADCFEu,h3=0x10325476u,h4=0xC3D2E1F0u;
     for(size_t off=0;off<total;off+=64){
@@ -295,6 +296,7 @@ struct Rank: t::Linear {
     size_t history_bytes=0;
     char* history_map=nullptr;
     std::string history_path;
+    vector<std::unique_ptr<char[]>> history_mem;   // fallback when no file is open (sessions off, multi-rank)
     size_t history_page_bytes(){
         int row_bytes=cfg.heads==32?512:256;
         constexpr int draft_bytes=d::K*sizeof(B);
@@ -304,7 +306,7 @@ struct Rank: t::Linear {
         if(history_map)munmap(history_map,history_bytes);
         history_map=nullptr;history_bytes=0;history_pages=0;
         if(history_fd>=0)close(history_fd);
-        history_fd=-1;
+        history_fd=-1;history_mem.clear();
     }
     // Open a conversation's history file: map what it holds (existing) or start empty.
     void history_open(const std::string& path,bool existing){
@@ -326,6 +328,14 @@ struct Rank: t::Linear {
     }
     char* history_page(int page){
         size_t pb=history_page_bytes();
+        if(history_fd<0){                      // no file (sessions unset / directed / multi-rank): in memory
+            if(page>=history_pages){
+                require(page==history_pages,"missing prompt page");
+                history_mem.emplace_back(new char[pb]);
+                history_pages=page+1;
+            }
+            return history_mem[page].get();
+        }
         if(page>=history_pages){
             require(page==history_pages,"missing prompt page");
             size_t need=size_t(page+1)*pb;
@@ -978,7 +988,8 @@ struct Session {
         out.resize(n);
         if(n)memcpy(out.data(),raw.data(),n*4);
     }
-    void history_select(const vector<int>& ids,int& cached){
+    void history_select(const vector<int>& ids,int& cached,bool allow_restore){
+        if(ranks.size()>1)return;                  // per-rank history files are not set up; stay in memory
         std::string dir=sessions_dir();
         if(dir.empty())return;
         int p=int(ids.size());
@@ -997,22 +1008,30 @@ struct Session {
             while(shared<lim&&uint32_t(ids[shared])==fid[shared])++shared;
             if(shared>best_shared){best_shared=shared;best=name.substr(0,name.size()-4);}
         }
-        if(best_shared>=min_tokens&&best_shared>=live_shared+min_gain){
-            for(auto& r:ranks)r->history_open(dir+"/"+best+".bin",true);
-            last_hist_name=best;
-            cached=best_shared;
-            if(!ranks.empty())cerr<<"history: restored "<<best<<" shared="<<best_shared<<"/"<<p<<"\n";
-            return;
+        if(allow_restore&&best_shared>=min_tokens&&best_shared>=live_shared+min_gain){
+            std::string bin=dir+"/"+best+".bin";
+            size_t pb=ranks.empty()?0:ranks.front()->history_page_bytes();
+            size_t need=size_t((best_shared+d::W-1)/d::W)*pb;
+            std::error_code e2;
+            if(pb&&std::filesystem::exists(bin,e2)&&std::filesystem::file_size(bin,e2)>=need){
+                for(auto& r:ranks)r->history_open(bin,true);
+                last_hist_name=best;
+                cached=best_shared;
+                std::filesystem::last_write_time(bin,std::filesystem::file_time_type::clock::now(),e2);
+                cerr<<"history: restored "<<best<<" shared="<<best_shared<<"/"<<p<<"\n";
+                return;
+            }
         }
-        bool cont=!previous.empty()&&live_shared>=int(previous.size())/2;
-        if(cont&&!last_hist_name.empty()&&!ranks.empty()&&!ranks.front()->history_path.empty())
-            return;                                    // still the live conversation's own file
+        bool cont=allow_restore&&!previous.empty()&&live_shared>=int(previous.size())/2
+            &&!last_hist_name.empty()&&!ranks.empty()&&!ranks.front()->history_path.empty();
+        if(cont)return;                            // still the live conversation's own file
         std::string name=hist_name(ids);
         for(auto& r:ranks)r->history_open(dir+"/"+name+".bin",false);
         last_hist_name=name;
-        cached=0;                    // a fresh file has no pages: the old cached prefix was the other conversation's
+        cached=0;                                  // a fresh file has no pages to restore a prefix from
     }
     void history_commit(const vector<int>& ids){
+        if(ranks.size()>1)return;
         std::string dir=sessions_dir();
         if(dir.empty())return;
         std::string name=hist_name(ids),want=dir+"/"+name+".bin";
@@ -1039,26 +1058,40 @@ struct Session {
     }
     static void hist_evict(const std::string& dir,const std::string& keep){
         uint64_t budget=uint64_t(env("GLIMMER_SESSIONS_MAX_GIB",64))<<30;
-        struct Item{std::filesystem::path ids,bin;uint64_t size;std::filesystem::file_time_type t;};
-        vector<Item> items;uint64_t total=0;
+        struct Item{std::string base;std::filesystem::path ids,bin;uint64_t size;
+                    std::filesystem::file_time_type t;};
+        std::map<std::string,Item> items;
         std::error_code ec;
         for(auto& e:std::filesystem::directory_iterator(dir,ec)){
             std::string n=e.path().filename().string();
-            if(n.rfind("tier-",0)!=0||n.size()<9||n.substr(n.size()-4)!=".ids")continue;
-            std::filesystem::path bin=dir+"/"+n.substr(0,n.size()-4)+".bin";
-            std::error_code e2;uint64_t sz=0;std::filesystem::file_time_type t;
-            if(std::filesystem::exists(bin,e2)){sz=std::filesystem::file_size(bin,e2);t=std::filesystem::last_write_time(bin,e2);}
-            else t=std::filesystem::last_write_time(e.path(),e2);
-            items.push_back({e.path(),bin,sz,t});total+=sz;
+            if(n.rfind("tier-",0)!=0||n.size()<9)continue;
+            std::string suf=n.substr(n.size()-4);
+            if(suf!=".bin"&&suf!=".ids")continue;
+            std::string base=n.substr(0,n.size()-4);
+            if(items.find(base)==items.end()){
+                Item it;it.base=base;
+                it.bin=dir+"/"+base+".bin";it.ids=dir+"/"+base+".ids";
+                std::error_code e2;it.size=0;it.t=std::filesystem::file_time_type::min();
+                if(std::filesystem::exists(it.bin,e2)){
+                    it.size=std::filesystem::file_size(it.bin,e2);
+                    it.t=std::max(it.t,std::filesystem::last_write_time(it.bin,e2));
+                }
+                if(std::filesystem::exists(it.ids,e2))
+                    it.t=std::max(it.t,std::filesystem::last_write_time(it.ids,e2));
+                items[base]=it;
+            }
         }
+        uint64_t total=0;for(auto& kv:items)total+=kv.second.size;
         if(total<=budget)return;
-        std::sort(items.begin(),items.end(),[](const Item&a,const Item&b){return a.t<b.t;});
-        for(auto& it:items){
+        vector<const Item*> v;v.reserve(items.size());
+        for(auto& kv:items)v.push_back(&kv.second);
+        std::sort(v.begin(),v.end(),[](const Item*a,const Item*b){return a->t<b->t;});
+        for(auto* it:v){
             if(total<=budget)break;
-            if(it.bin.stem().string()==keep)continue;
+            if(it->base==keep)continue;
             std::error_code e3;
-            std::filesystem::remove(it.bin,e3);std::filesystem::remove(it.ids,e3);
-            total-=it.size;
+            std::filesystem::remove(it->bin,e3);std::filesystem::remove(it->ids,e3);
+            total-=it->size;
         }
     }
     void run(const Case& test,Options* options=nullptr){
@@ -1070,7 +1103,7 @@ struct Session {
             int limit=std::min(previous.size(),test.ids.size()-1);
             while(cached<limit&&previous[cached]==test.ids[cached])++cached;
         }
-        if(resident&&options->reuse&&!ranks.front()->directed)history_select(test.ids,cached);
+        if(resident)history_select(test.ids,cached,options->reuse&&!ranks.front()->directed);
         bool directed=ranks.front()->directed;
         require(!directed||(mesh.nr==1&&test.mode=="graph"&&!getenv("GLIMMER_TEACHER")&&
                 int(test.ids.size())>test.tokens),"invalid acceptance replay");
