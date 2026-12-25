@@ -1381,6 +1381,7 @@ int main(int argc,char** argv){
         cerr<<"verified weights in "<<now()-started<<" s\n";
         if(serve){
             Session session(devices,false,wt,dr,capacity);
+            wt.drop_cached();dr.drop_cached();     // weights are on the GPU now: let go of the mapping's pages
             cout<<"{\"ready\":true,\"capacity\":"<<capacity<<"}"<<std::endl;
             string line;
             while(std::getline(std::cin,line)){

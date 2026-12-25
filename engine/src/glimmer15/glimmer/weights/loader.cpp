@@ -150,9 +150,14 @@ Weights::Weights(const filesystem::path& dir,bool draft){
         for(auto [a,b]:ranges){check(a==cur,"hole/overlap");cur=b;}
         check(cur==bytes,"trailing data");total+=cur;
         maps.push_back(p);
+        map_bytes.push_back(f.bytes);
     }
     check(total==idx.at("metadata").at("total_size")&&seen.size()==wm.size()&&tensors.size()==expected.size(),"incomplete set");
     for(auto& [key,nk]:dims)linear.emplace(key,Matrix{nk.first,nk.second,at(key+".weight_packed").data,
         at(key+".weight_scale").data,at(key+".weight_offset").data});
+}
+void Weights::drop_cached()const{
+    for(size_t i=0;i<maps.size()&&i<map_bytes.size();++i)
+        madvise(const_cast<uint8_t*>(maps[i].get()),map_bytes[i],MADV_DONTNEED);
 }
 }

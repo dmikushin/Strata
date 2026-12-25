@@ -20,6 +20,7 @@ struct Matrix {
 };
 class Weights {
     std::vector<std::shared_ptr<const uint8_t>> maps;
+    std::vector<size_t> map_bytes;
     std::map<std::string,Tensor> tensors;
     std::map<std::string,Matrix> linear;
 public:
@@ -28,6 +29,10 @@ public:
     const auto& matrices()const{return linear;}
     const auto& views()const{return tensors;}
     const Tensor& at(const std::string& name)const{return tensors.at(name);}
+    // The mapping is only read while the model is packed into device memory; after that the
+    // resident file pages are dead weight in the process RSS (~16 GB of safetensors). Dropping
+    // them keeps the mapping valid (a later read just faults the page back from the file).
+    void drop_cached()const;
 };
 struct Slice {int row,n,col,k;};
 struct AlignedFree {void operator()(void*)const noexcept;};
