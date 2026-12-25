@@ -26,6 +26,9 @@
 #include <cstdio>
 #include <csignal>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 
 namespace {
 using namespace glimmer;
@@ -47,6 +50,40 @@ void ck(cudaError_t rc,int line){
 void require(bool ok,string why){if(!ok)throw std::runtime_error(why);}
 double now(){return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();}
 int env(const char* key,int fallback){return getenv(key)?std::stoi(getenv(key)):fallback;}
+
+// SHA-1 over the little-endian uint32 tokens, first 16 hex digits: the name a conversation's
+// history file gets (tier-<hash(ids)>-<len>), as in the omen branch's disk tier.
+string ids_sha1_16(const vector<int>& ids){
+    uint64_t bits=uint64_t(ids.size())*32;
+    vector<uint8_t> msg(ids.size()*4+9);
+    for(size_t i=0;i<ids.size();i++){
+        uint32_t v=uint32_t(ids[i]);
+        msg[4*i]=v&255;msg[4*i+1]=(v>>8)&255;msg[4*i+2]=(v>>16)&255;msg[4*i+3]=v>>24;
+    }
+    msg[ids.size()*4]=0x80;
+    size_t total=((msg.size()+7)/64)*64;msg.resize(total);
+    for(int i=0;i<8;i++)msg[total-1-i]=uint8_t(bits>>(8*i));
+    uint32_t h0=0x67452301u,h1=0xEFCDAB89u,h2=0x98BADCFEu,h3=0x10325476u,h4=0xC3D2E1F0u;
+    for(size_t off=0;off<total;off+=64){
+        uint32_t ww[80];
+        for(int i=0;i<16;i++)ww[i]=(uint32_t(msg[off+4*i])<<24)|(uint32_t(msg[off+4*i+1])<<16)
+                                |(uint32_t(msg[off+4*i+2])<<8)|uint32_t(msg[off+4*i+3]);
+        for(int i=16;i<80;i++){uint32_t v=ww[i-3]^ww[i-8]^ww[i-14]^ww[i-16];ww[i]=(v<<1)|(v>>31);}
+        uint32_t a=h0,b=h1,c=h2,d=h3,e=h4;
+        for(int i=0;i<80;i++){
+            uint32_t f,k;
+            if(i<20){f=(b&c)|(~b&d);k=0x5A827999u;}
+            else if(i<40){f=b^c^d;k=0x6ED9EBA1u;}
+            else if(i<60){f=(b&c)|(b&d)|(c&d);k=0x8F1BBCDCu;}
+            else{f=b^c^d;k=0xCA62C1D6u;}
+            uint32_t t=((a<<5)|(a>>27))+f+e+k+ww[i];
+            e=d;d=c;c=(b<<30)|(b>>2);b=a;a=t;
+        }
+        h0+=a;h1+=b;h2+=c;h3+=d;h4+=e;
+    }
+    char buf[64];snprintf(buf,sizeof(buf),"%08x%08x%08x%08x",h0,h1,h2,h3);
+    return string(buf,16);
+}
 
 // Crash capture (GLIMMER_GDB_ON_FAIL=1): on an internal failure or a fatal signal print what failed,
 // then stop the process with SIGSTOP so a debugger can look at the live call stack
@@ -248,18 +285,68 @@ struct Rank: t::Linear {
     // Absolute prompt rows, layer-major inside each host page. Global
     // attention already has linear storage on the device. The two local
     // rings wrap independently and decode can overwrite both completely.
-    vector<std::unique_ptr<char[]>> history;
+    // Absolute prompt rows, layer-major inside each host page. Global attention has linear
+    // storage on the device; the two local rings wrap independently and decode can overwrite both
+    // completely. The pages are the host copy of those rings plus the draft caches that prefix
+    // reuse restores. They live in a file per conversation on disk (Session::history_*), not in
+    // memory: each page is mapped from that file and, after a snapshot, flushed and dropped from
+    // the page cache (~60 KiB/token: 123.7 MB per 2048-token page; a 300k prompt was 18 GiB).
+    int history_fd=-1,history_pages=0;
+    size_t history_bytes=0;
+    char* history_map=nullptr;
+    std::string history_path;
+    size_t history_page_bytes(){
+        int row_bytes=cfg.heads==32?512:256;
+        constexpr int draft_bytes=d::K*sizeof(B);
+        return size_t(d::W)*(78*size_t(row_bytes)+10*size_t(draft_bytes));
+    }
+    void history_close(){
+        if(history_map)munmap(history_map,history_bytes);
+        history_map=nullptr;history_bytes=0;history_pages=0;
+        if(history_fd>=0)close(history_fd);
+        history_fd=-1;
+    }
+    // Open a conversation's history file: map what it holds (existing) or start empty.
+    void history_open(const std::string& path,bool existing){
+        history_close();history_path=path;
+        history_fd=open(path.c_str(),O_RDWR|O_CREAT,0600);
+        require(history_fd>=0,"cannot open history file");
+        size_t pb=history_page_bytes(),have=0;
+        if(existing){
+            struct stat st{};
+            require(fstat(history_fd,&st)==0,"cannot stat history file");
+            have=size_t(st.st_size);
+            require(have%pb==0,"history file size");
+        }else require(ftruncate(history_fd,0)==0,"cannot truncate history file");
+        if(have){
+            void* m=mmap(nullptr,have,PROT_READ|PROT_WRITE,MAP_SHARED,history_fd,0);
+            require(m!=MAP_FAILED,"cannot map history file");
+            history_map=static_cast<char*>(m);history_bytes=have;history_pages=int(have/pb);
+        }
+    }
+    char* history_page(int page){
+        size_t pb=history_page_bytes();
+        if(page>=history_pages){
+            require(page==history_pages,"missing prompt page");
+            size_t need=size_t(page+1)*pb;
+            require(ftruncate(history_fd,off_t(need))==0,"cannot size history file");
+            void* m=mmap(nullptr,need,PROT_READ|PROT_WRITE,MAP_SHARED,history_fd,0);
+            require(m!=MAP_FAILED,"cannot map history file");
+            if(history_map)munmap(history_map,history_bytes);
+            history_map=static_cast<char*>(m);history_bytes=need;history_pages=page+1;
+        }
+        return history_map+size_t(page)*pb;
+    }
     void transfer(int from,int to,bool restore){
         int row_bytes=cfg.heads==32?512:256;
         constexpr int draft_bytes=d::K*sizeof(B);
+        size_t page_bytes=history_page_bytes();
+        int first_page=from;
         while(from<to){
             int page=from/d::W,off=from%d::W;
             int count=std::min({to-from,d::W-off,t::ring-from%t::ring});
-            if(int(history.size())<=page){
-                require(!restore&&page==int(history.size()),"missing prompt page");
-                history.emplace_back(new char[d::W*(78*row_bytes+10*draft_bytes)]);
-            }
-            char* base=history[page].get();
+            if(page>=history_pages)require(!restore,"missing prompt page");
+            char* base=history_page(page);
             auto copy=[&](void* device,int ring,int bytes){
                 auto gpu=static_cast<char*>(device)+(from%ring)*bytes;
                 auto cpu=base+off*bytes;
@@ -276,6 +363,12 @@ struct Rank: t::Linear {
                 copy(cache[i].value,d::W,draft_bytes);
             }
             from+=count;
+        }
+        if(!restore&&history_fd>=0){
+            int p0=first_page/d::W,p1=(to-1)/d::W;
+            size_t span=size_t(p1-p0+1)*page_bytes;
+            msync(history_map+size_t(p0)*page_bytes,span,MS_SYNC);
+            (void)posix_fadvise(history_fd,off_t(size_t(p0)*page_bytes),off_t(span),POSIX_FADV_DONTNEED);
         }
     }
     bool skip_head=false,rsag=false,tune=false,canonical=true;
@@ -863,6 +956,111 @@ struct Session {
         cout<<name<<" "<<tag<<" rows="<<written<<std::endl;
     }
     vector<int> previous;
+    std::string last_hist_name;
+    // ---- conversations on disk: one file per conversation --------------------------------------
+    // Same scheme as the omen branch's disk tier (terminal/serve/disk_tier.py): files are
+    // tier-<sha1(ids)[:16]>-<len>.bin plus a .ids sidecar with the uint32 tokens, a file is chosen
+    // for a restore by the longest shared prefix (>= min_tokens and >= live_shared + min_gain) and
+    // the directory is kept under max_gib by least recent use. (glimmer has no per-file
+    // checkpoint: a restore resumes from any shared prefix, so no .ckpt sidecar.)
+    std::string sessions_dir(){
+        const char* d=getenv("GLIMMER_SESSIONS_DIR");
+        return d?std::string(d):std::string();
+    }
+    static std::string hist_name(const vector<int>& ids){
+        return "tier-"+ids_sha1_16(ids)+"-"+std::to_string(ids.size());
+    }
+    static void hist_read_ids(const std::filesystem::path& path,vector<uint32_t>& out){
+        std::ifstream f(path,std::ios::binary);
+        if(!f)return;
+        std::string raw((std::istreambuf_iterator<char>(f)),std::istreambuf_iterator<char>());
+        size_t n=raw.size()/4;
+        out.resize(n);
+        if(n)memcpy(out.data(),raw.data(),n*4);
+    }
+    void history_select(const vector<int>& ids,int& cached){
+        std::string dir=sessions_dir();
+        if(dir.empty())return;
+        int p=int(ids.size());
+        int live_shared=cached;
+        int min_tokens=env("GLIMMER_SESSIONS_MIN_TOKENS",16384);
+        int min_gain=env("GLIMMER_SESSIONS_MIN_GAIN",4096);
+        std::string best;int best_shared=0;
+        std::error_code ec;
+        for(auto& e:std::filesystem::directory_iterator(dir,ec)){
+            std::string name=e.path().filename().string();
+            if(name.rfind("tier-",0)!=0||name.size()<9||name.substr(name.size()-4)!=".ids")continue;
+            vector<uint32_t> fid;
+            hist_read_ids(e.path(),fid);
+            int lim=int(std::min<size_t>(fid.size(),size_t(p>0?p-1:0)));
+            int shared=0;
+            while(shared<lim&&uint32_t(ids[shared])==fid[shared])++shared;
+            if(shared>best_shared){best_shared=shared;best=name.substr(0,name.size()-4);}
+        }
+        if(best_shared>=min_tokens&&best_shared>=live_shared+min_gain){
+            for(auto& r:ranks)r->history_open(dir+"/"+best+".bin",true);
+            last_hist_name=best;
+            cached=best_shared;
+            if(!ranks.empty())cerr<<"history: restored "<<best<<" shared="<<best_shared<<"/"<<p<<"\n";
+            return;
+        }
+        bool cont=!previous.empty()&&live_shared>=int(previous.size())/2;
+        if(cont&&!last_hist_name.empty()&&!ranks.empty()&&!ranks.front()->history_path.empty())
+            return;                                    // still the live conversation's own file
+        std::string name=hist_name(ids);
+        for(auto& r:ranks)r->history_open(dir+"/"+name+".bin",false);
+        last_hist_name=name;
+        cached=0;                    // a fresh file has no pages: the old cached prefix was the other conversation's
+    }
+    void history_commit(const vector<int>& ids){
+        std::string dir=sessions_dir();
+        if(dir.empty())return;
+        std::string name=hist_name(ids),want=dir+"/"+name+".bin";
+        for(auto& r:ranks){
+            if(r->history_path!=want){
+                require(rename(r->history_path.c_str(),want.c_str())==0,"cannot rename history file");
+                r->history_path=want;
+            }
+        }
+        std::string ids_path=dir+"/"+name+".ids",tmp=ids_path+".tmp";
+        {
+            std::ofstream f(tmp,std::ios::binary|std::ios::trunc);
+            require(f.good(),"cannot write history ids");
+            vector<uint32_t> w(ids.begin(),ids.end());
+            f.write(reinterpret_cast<const char*>(w.data()),std::streamsize(w.size()*4));
+            f.close();
+        }
+        require(rename(tmp.c_str(),ids_path.c_str())==0,"cannot store history ids");
+        if(!last_hist_name.empty()&&last_hist_name!=name){
+            std::error_code ec;std::filesystem::remove(dir+"/"+last_hist_name+".ids",ec);
+        }
+        last_hist_name=name;
+        hist_evict(dir,name);
+    }
+    static void hist_evict(const std::string& dir,const std::string& keep){
+        uint64_t budget=uint64_t(env("GLIMMER_SESSIONS_MAX_GIB",64))<<30;
+        struct Item{std::filesystem::path ids,bin;uint64_t size;std::filesystem::file_time_type t;};
+        vector<Item> items;uint64_t total=0;
+        std::error_code ec;
+        for(auto& e:std::filesystem::directory_iterator(dir,ec)){
+            std::string n=e.path().filename().string();
+            if(n.rfind("tier-",0)!=0||n.size()<9||n.substr(n.size()-4)!=".ids")continue;
+            std::filesystem::path bin=dir+"/"+n.substr(0,n.size()-4)+".bin";
+            std::error_code e2;uint64_t sz=0;std::filesystem::file_time_type t;
+            if(std::filesystem::exists(bin,e2)){sz=std::filesystem::file_size(bin,e2);t=std::filesystem::last_write_time(bin,e2);}
+            else t=std::filesystem::last_write_time(e.path(),e2);
+            items.push_back({e.path(),bin,sz,t});total+=sz;
+        }
+        if(total<=budget)return;
+        std::sort(items.begin(),items.end(),[](const Item&a,const Item&b){return a.t<b.t;});
+        for(auto& it:items){
+            if(total<=budget)break;
+            if(it.bin.stem().string()==keep)continue;
+            std::error_code e3;
+            std::filesystem::remove(it.bin,e3);std::filesystem::remove(it.ids,e3);
+            total-=it.size;
+        }
+    }
     void run(const Case& test,Options* options=nullptr){
         bool resident=options!=nullptr;
         bool sampling=resident&&options->temperature>0;
@@ -872,6 +1070,7 @@ struct Session {
             int limit=std::min(previous.size(),test.ids.size()-1);
             while(cached<limit&&previous[cached]==test.ids[cached])++cached;
         }
+        if(resident&&options->reuse&&!ranks.front()->directed)history_select(test.ids,cached);
         bool directed=ranks.front()->directed;
         require(!directed||(mesh.nr==1&&test.mode=="graph"&&!getenv("GLIMMER_TEACHER")&&
                 int(test.ids.size())>test.tokens),"invalid acceptance replay");
@@ -979,6 +1178,7 @@ struct Session {
         if(resident){
             snapshot(p);
             previous=test.ids;
+            history_commit(test.ids);
         }
         int first=ranks[0]->anchor();
         each([&](Rank& r){require(r.anchor()==first,"TP anchor disagreement");});

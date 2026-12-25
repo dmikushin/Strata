@@ -38,6 +38,10 @@ export CUDA_MODULE_LOADING=EAGER
 export OMP_NUM_THREADS=8
 # 512k context on one 24 GiB card: attention split workspace = batch*heads*ceil(capacity/chunk)*520 B.
 # chunk 512 with the prefill width at 256 rows keeps it at 4.36 GB (1024 splits); KV is 2.18 GB.
+export GLIMMER_SESSIONS_DIR=/opt/strata-omen/sessions
+export GLIMMER_SESSIONS_MIN_TOKENS=16384
+export GLIMMER_SESSIONS_MIN_GAIN=4096
+export GLIMMER_SESSIONS_MAX_GIB=64
 export GLIMMER_CHUNK=512
 export GLIMMER_PREFILL=256
 # On an internal failure the runner stops itself (SIGSTOP) so gdb can attach; see omen-reup.py's sibling
