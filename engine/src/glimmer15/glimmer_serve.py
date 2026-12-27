@@ -24,6 +24,106 @@ MODEL_NAMES = (MODEL, "glimmer", "omen/glimmer", "strata", "omen/strata")
 EFFORTS = ("low", "medium", "high", "xhigh")
 
 
+# ---- OpenAI-compatible error contract ----------------------------------------------------------
+# Every refusal is {"error": {"type", "code", "message"}} with the matching HTTP status, and
+# is logged with timestamp, model, status, type/code and the full message. Validation failures
+# arrive as ValueError with a human sentence (glimmer_protocol.fail); the class below turns
+# that sentence into type/code so the status line and the body agree.
+
+_ERROR_RULES = (
+    ("unknown model",                          404, "not_found_error",       "model_not_found"),
+    ("exceeds capacity",                       400, "invalid_request_error", "context_length_exceeded"),
+    ("max_tokens must be an integer",          400, "invalid_request_error", "max_tokens_out_of_range"),
+    ("unsupported reasoning_effort",           400, "invalid_request_error", "unsupported_reasoning_effort"),
+    ("expected one completion without response_format",
+                                               400, "invalid_request_error", "unsupported_parameter"),
+    ("invalid stream options",                 400, "invalid_request_error", "unsupported_parameter"),
+    ("include_usage must be boolean",          400, "invalid_request_error", "unsupported_parameter"),
+    ("stream requires an event sink",          400, "invalid_request_error", "unsupported_parameter"),
+    ("serialization",                          400, "invalid_request_error", "invalid_request"),
+    ("expected a JSON object",                 400, "invalid_request_error", "invalid_request"),
+    ("expected 1 to 1048576 bytes",            400, "invalid_request_error", "invalid_request"),
+    ("seed must be a 64-bit integer",          400, "invalid_request_error", "invalid_parameter"),
+    ("parallel_tool_calls must be boolean",    400, "invalid_request_error", "unsupported_parameter"),
+    ("expected chat_template_kwargs object",   400, "invalid_request_error", "unsupported_parameter"),
+    ("enable_thinking must be boolean",        400, "invalid_request_error", "unsupported_parameter"),
+    ("expected up to four nonempty stop strings",
+                                               400, "invalid_request_error", "invalid_parameter"),
+    ("unknown tool_choice function",           400, "invalid_request_error", "invalid_tool_choice"),
+    ("unsupported tool_choice",                400, "invalid_request_error", "invalid_tool_choice"),
+    ("tool_choice requires tools",             400, "invalid_request_error", "invalid_tool_choice"),
+    ("expected a tools array",                 400, "invalid_request_error", "invalid_tool"),
+    ("expected a function with a valid",       400, "invalid_request_error", "invalid_tool"),
+    ("duplicate function or invalid parameters",
+                                               400, "invalid_request_error", "invalid_tool"),
+    ("unknown tool_call_id",                   400, "invalid_request_error", "invalid_tool_call"),
+    ("tool name does not match tool_call_id",  400, "invalid_request_error", "invalid_tool_call"),
+    ("tool result needs a name",               400, "invalid_request_error", "invalid_tool_call"),
+    ("expected unique tool call id",           400, "invalid_request_error", "invalid_tool_call"),
+    ("expected tool_calls array",              400, "invalid_request_error", "invalid_tool_call"),
+    ("function arguments must be a JSON object",
+                                               400, "invalid_request_error", "invalid_tool_call"),
+    ("invalid message role",                   400, "invalid_request_error", "invalid_messages"),
+    ("expected nonempty messages",             400, "invalid_request_error", "invalid_messages"),
+    ("expected text messages",                 400, "invalid_request_error", "invalid_messages"),
+    ("expected text reasoning",                400, "invalid_request_error", "invalid_messages"),
+    ("invalid ids, output budget",             400, "invalid_request_error", "invalid_request"),
+    ("model did not produce the required tool call",
+                                               502, "api_error",             "tool_call_not_produced"),
+    ("malformed or unexpected function call",  502, "api_error",             "tool_call_malformed"),
+    ("malformed tool parameter",               502, "api_error",             "tool_call_malformed"),
+    ("duplicate tool parameter",               502, "api_error",             "tool_call_malformed"),
+    ("invalid JSON tool parameter",            502, "api_error",             "tool_call_malformed"),
+    ("parallel calls are disabled",            502, "api_error",             "tool_call_malformed"),
+    ("unexpected ATEM in text channel",        502, "api_error",             "invalid_output"),
+    ("unexpected control token",               502, "api_error",             "invalid_output"),
+    ("invalid recipient header",               502, "api_error",             "invalid_output"),
+)
+
+
+def error_envelope(kind, code, message):
+    """The OpenAI error body: {"error": {"type", "code", "message"}}."""
+    return {"error": {"type": kind, "code": code, "message": message}}
+
+
+def classify_error(exc):
+    """(status, type, code, message) for a refusal raised as ValueError / text."""
+    message = str(exc)
+    low = message.lower()
+    for needle, status, kind, code in _ERROR_RULES:
+        if needle in low:
+            return status, kind, code, message
+    return 400, "invalid_request_error", "invalid_request", message
+
+
+def log_error(status, kind, code, message, model=""):
+    """One grep-able line for every refusal: time, model, status, type/code, full message."""
+    print(f"{datetime.now(timezone.utc).isoformat()} error {status} {kind}/{code} "
+          f"model={model or '-'}: {message}", file=sys.stderr, flush=True)
+
+
+def normalize_effort(effort, policy):
+    """Map OpenAI-standard reasoning_effort names onto what the template accepts.
+
+    The template knows low/medium/high/xhigh. "none" is thinking off, switched through
+    enable_thinking (the template has no zero-effort level); minimal -> low, max -> xhigh.
+    """
+    if not isinstance(effort, str):
+        fail("unsupported reasoning_effort: expected a string")
+    token = effort.strip().lower()
+    if token == "none":
+        policy.thinking = False
+        policy.prefix = ""
+        return "low"
+    if token == "minimal":
+        return "low"
+    if token == "max":
+        return "xhigh"
+    if token not in EFFORTS:
+        fail(f"unsupported reasoning_effort {effort!r}; expected low/medium/high/xhigh or none/minimal/max")
+    return token
+
+
 class ChatFormat:
     def __init__(self, root):
         target = root / "packed-int4"
@@ -116,10 +216,11 @@ class Runner:
         if type(limit) is not int or not 1 <= limit <= 16384:
             fail("max_tokens must be an integer in [1,16384]")
         policy = Policy(request)
-        effort = request.get("reasoning_effort", self.args.reasoning_effort)
+        effort = normalize_effort(request.get("reasoning_effort", self.args.reasoning_effort), policy)
         ids = self.format.encode(request.get("messages"), effort, policy=policy)
         if len(ids) + limit + 16 > self.args.capacity:
-            fail("prompt and output exceed capacity minus 16 reserved tokens")
+            fail(f"prompt {len(ids)} tokens + max_tokens {limit} + 16 reserved exceeds capacity "
+                 f"{self.args.capacity}; reduce max_tokens or context")
         params = {k: request[k] for k in ("temperature", "top_k", "top_p", "min_p", "seed")
                   if request.get(k) is not None}
         if "seed" in params and (type(params["seed"]) is not int or
@@ -200,8 +301,9 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def error(self, status, message):
-        self.reply(status, {"error": {"message": message, "code": status}})
+    def error(self, status, kind, code, message, model=""):
+        log_error(status, kind, code, message, model)
+        self.reply(status, error_envelope(kind, code, message))
 
     def do_GET(self):
         if self.path == "/health":
@@ -211,12 +313,14 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, dict(object="list", data=[
                 dict(id=MODEL, object="model", created=0, owned_by="local")]))
         else:
-            self.error(404, "unknown endpoint")
+            self.error(404, "not_found_error", "unknown_endpoint", f"unknown endpoint {self.path}")
 
     def do_POST(self):
         if self.path != "/v1/chat/completions":
-            return self.error(404, "unknown endpoint")
+            return self.error(404, "not_found_error", "unknown_endpoint",
+                              f"unknown endpoint {self.path}")
         started = False
+        model = ""
 
         def event(value):
             nonlocal started
@@ -236,6 +340,8 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < size <= 1048576:
                 fail("expected 1 to 1048576 bytes")
             request = json.loads(self.rfile.read(size))
+            if isinstance(request, dict):
+                model = str(request.get("model") or "")
             # The runner takes one request at a time; the lock keeps the queue here, in the
             # server, while /health and /v1/models still answer from other threads.
             with self.server.chat_lock:
@@ -243,14 +349,24 @@ class Handler(BaseHTTPRequestHandler):
             if started:
                 return event(None)
         except (ValueError, RecursionError) as exc:
+            status, kind, code, message = classify_error(exc)
+            log_error(status, kind, code, message, model)
             if started:
-                event(dict(error=dict(message=str(exc), code=400)))
+                event(error_envelope(kind, code, message))
                 return event(None)
-            return self.error(400, str(exc))
+            return self.reply(status, error_envelope(kind, code, message))
         except (RuntimeError, OSError) as exc:
+            message = str(exc)
+            log_error(503, "api_error", "backend_failed", message, model)
             if started:
                 return
-            return self.error(503, str(exc))
+            return self.reply(503, error_envelope("api_error", "backend_failed", message))
+        except Exception as exc:  # an unexpected failure must still reach the client as an envelope
+            message = f"{type(exc).__name__}: {exc}"
+            log_error(500, "api_error", "internal_error", message, model)
+            if started:
+                return
+            return self.reply(500, error_envelope("api_error", "internal_error", message))
         self.reply(200, result)
 
 
