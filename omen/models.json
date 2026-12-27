@@ -1,6 +1,8 @@
 [
   {
     "names": [
+      "glimmer",
+      "omen/glimmer",
       "strata",
       "omen/strata"
     ],

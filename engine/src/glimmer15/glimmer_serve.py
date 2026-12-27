@@ -20,7 +20,7 @@ from glimmer_protocol import Channels, Policy, fail, history
 
 MODEL = "muse-glimmer"
 # Names the router (models.json) may send; the canonical name here is the model's own identity.
-MODEL_NAMES = (MODEL, "strata", "omen/strata")
+MODEL_NAMES = (MODEL, "glimmer", "omen/glimmer", "strata", "omen/strata")
 EFFORTS = ("low", "medium", "high", "xhigh")
 
 
