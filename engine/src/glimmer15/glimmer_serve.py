@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Text chat for the packed INT4 target and DFlash-2 assistant."""
 import argparse
+import collections
 import json
 import re
 import subprocess
@@ -100,6 +101,39 @@ def log_error(status, kind, code, message, model=""):
     """One grep-able line for every refusal: time, model, status, type/code, full message."""
     print(f"{datetime.now(timezone.utc).isoformat()} error {status} {kind}/{code} "
           f"model={model or '-'}: {message}", file=sys.stderr, flush=True)
+
+
+class SerialGate:
+    """One completion at a time, first come first served.
+
+    threading.Lock is not fair: a waiter can be overtaken by a fresh arrival, and a 46k-token
+    dario turn starved for two minutes behind a stream of 1-3k requests. Every waiter takes a
+    ticket here and is admitted strictly in arrival order.
+    """
+
+    def __init__(self):
+        self._cond = threading.Condition()
+        self._waiters = collections.deque()
+        self._busy = False
+
+    def __enter__(self):
+        with self._cond:
+            if not self._busy and not self._waiters:
+                self._busy = True
+                return self
+            ticket = object()
+            self._waiters.append(ticket)
+            while self._busy or self._waiters[0] is not ticket:
+                self._cond.wait()
+            self._waiters.popleft()
+            self._busy = True
+            return self
+
+    def __exit__(self, *exc):
+        with self._cond:
+            self._busy = False
+            self._cond.notify_all()
+        return False
 
 
 def normalize_effort(effort, policy):
@@ -420,7 +454,7 @@ def main():
         else:
             with ThreadingHTTPServer((args.host, args.port), Handler) as server:
                 server.runner = runner
-                server.chat_lock = threading.Lock()
+                server.chat_lock = SerialGate()
                 print(f"Serving on {server.server_address}", file=sys.stderr, flush=True)
                 server.serve_forever()
     finally:
